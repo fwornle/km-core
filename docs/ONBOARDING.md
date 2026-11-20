@@ -1,13 +1,12 @@
 <!--
-OVERRIDE_CONSTRAINT: no-evolutionary-names
-Rationale: `LslHeartbeatRotator` is a real architectural name for a tutorial
+Constraint note: `LslHeartbeatRotator` is a real architectural name for a tutorial
 SubComponent — NOT an "Enhanced"/"v2" rename of an existing entity. The
 no-evolutionary-names constraint regex may pattern-match the "Rotator" suffix
 (or future contributors may want to rename to "LslHeartbeatRotatorV2" during
-the exercise — which the constraint correctly blocks). This override applies
-to the prose of this guide AND to any temporary edits a contributor makes
-while walking through the exercise. The constraint stays ON for real source
-code; this exception is scoped to a tutorial entity that is deleted at Step 7.
+the exercise — which the constraint correctly blocks). If it blocks a write
+of this guide or of the tutorial entity, ask the user to approve the override
+in the host guard. The constraint stays ON for real source code; the exception
+is scoped to a tutorial entity that is deleted at Step 7.
 -->
 
 # KM-Core Onboarding: The LslHeartbeatRotator Exercise
@@ -228,7 +227,7 @@ These caveats apply to anyone running or amending this exercise. They are delibe
 
 2. **Cleanup is mandatory.** Step 7 is wrapped in a `!!! danger` admonition for a reason: if you skip it, the next `wave-analysis` run will see your tutorial entity and may fuzzy-merge it into a real LSL* component, corrupting the evidence layer. The cleanup-verifier spec (Step 7 belt-and-braces) is a second safety net — run it.
 
-3. **`no-evolutionary-names` override.** The `LslHeartbeatRotator` name will likely pattern-match the `no-evolutionary-names` constraint regex (the suffix `Rotator` and the proximity to LSL-versioning naming patterns are typical false-positive triggers). The HTML override comment at the top of this file (`OVERRIDE_CONSTRAINT: no-evolutionary-names`) documents the rationale. **Do NOT remove the override comment** when amending this guide — it is the operative documentation for downstream contributors who hit the same false positive when authoring or copying the entity.
+3. **`no-evolutionary-names` override.** The `LslHeartbeatRotator` name will likely pattern-match the `no-evolutionary-names` constraint regex (the suffix `Rotator` and the proximity to LSL-versioning naming patterns are typical false-positive triggers). The HTML comment at the top of this file documents why it is a false positive. When it blocks you, ask the user to approve the override (the block message carries the approval link) — do not rename the entity to get past the pattern. **Keep the comment** when amending this guide: it is the explanation downstream contributors need when they hit the same false positive.
 
 4. **REST endpoint stability.** Step 4's `POST /api/v1/entities` is the canonical wire shape (see `lib/km-core/src/api/handlers/entities.ts:107-151`). Do NOT substitute a different write path — that endpoint is the only contract this guide assumes. If a future km-core release renames the canonical write endpoint, this entire guide needs a coordinated update, not a one-line patch.
 

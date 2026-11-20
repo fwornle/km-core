@@ -1,9 +1,10 @@
 <!--
-OVERRIDE_CONSTRAINT: documentation-filename-format
-Rationale: README-TEMPLATE.md is a canonical README skeleton. The uppercase
+Name: README-TEMPLATE.md is a canonical README skeleton. The uppercase
 "TEMPLATE" suffix is deliberate and is consumed by the project's planning
 record. Do not rename or lowercase the suffix without coordinating across the
-shipped per-system READMEs that reference this file.
+shipped per-system READMEs that reference this file. If the
+documentation-filename-format rule blocks a write here, ask the user to
+approve the override; do not rename the file to get past it.
 -->
 
 # {System Name}
