@@ -206,6 +206,26 @@ describe('createKmCoreRouter — canonical /api/v1 surface', () => {
     expect(res.body.data.activeSnapshot).toBeNull();
   });
 
+  test('GET /api/v1/stats reports the activeSnapshot the consumer supplies', async () => {
+    // km-core has no notion of a restored snapshot; a consumer that restores
+    // (OKM) says which one is active. Asked per request, so a restore or a
+    // return to live shows up on the next read.
+    let active: { hash: string; message: string; date: string } | null = {
+      hash: 'abc1234', message: 'before cleanup', date: '2026-04-08T00:00:00.000Z',
+    };
+    const app2 = express();
+    app2.use(express.json());
+    const r = Router();
+    createKmCoreRouter(store, r as never, { activeSnapshot: () => active });
+    app2.use('/api/v1', r);
+
+    const res = await request(app2).get('/api/v1/stats');
+    expect(res.body.data.activeSnapshot).toEqual(active);
+    active = null;
+    const live = await request(app2).get('/api/v1/stats');
+    expect(live.body.data.activeSnapshot).toBeNull();
+  });
+
   test('All 15 canonical endpoints are registered (smoke: any status != 404)', async () => {
     // Probe each canonical path with its expected verb. 404 = route never registered
     // (failure); 200/201/400/500 = handler wired (registration success).
