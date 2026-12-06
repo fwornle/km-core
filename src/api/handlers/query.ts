@@ -277,12 +277,8 @@ export function queryRoutes(
         componentCount,
         connectivity,
         lastUpdated: new Date().toISOString(),
-        activeSnapshot: null,
+        activeSnapshot: opts.activeSnapshot?.() ?? null,
       });
-      // Reference opts to keep signature honest (registry-aware stats may
-      // surface here in a future revision — currently the wire shape does
-      // not carry ontologyClass counts).
-      void opts;
       res.json({ success: true, data: wire });
     },
   });

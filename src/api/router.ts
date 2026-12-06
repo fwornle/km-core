@@ -79,6 +79,11 @@ export interface KmCoreRouterOptions {
    *  predicate, or null for "no filter". km-core has no notion of who owns
    *  an entity — the consumer does (coding maps `?teams=` to projects). */
   entityFilter?: (query: Record<string, unknown>) => ((e: Entity) => boolean) | null;
+  /** What `GET /stats` reports as `activeSnapshot`: the snapshot the graph
+   *  was restored to, or null while it is live. km-core does not know — a
+   *  consumer with its own restore (OKM's git-based /api/okm/restore) does.
+   *  Called per request; omitted = always null. */
+  activeSnapshot?: () => unknown;
 }
 
 /**
