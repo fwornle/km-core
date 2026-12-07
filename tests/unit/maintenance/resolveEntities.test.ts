@@ -672,6 +672,41 @@ describe('resolveEntities (Phase 41 Plan 06)', () => {
   });
 
   // -------------------------------------------------------------------------
+  // Test J2: Genuine match whose description exceeds the summary truncation
+  // -------------------------------------------------------------------------
+  test('J2: survivor with a description longer than the 200-char summary cap still merges', async () => {
+    const ctx = makeStoreCtx();
+    try {
+      const longDesc = 'RPU exits with code 12 because the trigger signal is missing. '.repeat(6);
+      expect(longDesc.length).toBeGreaterThan(200);
+      const keepId = await seedEntity(ctx.store, { name: 'J2-Keep', description: longDesc });
+      const dupId = await seedEntity(ctx.store, { name: 'J2-Dup', description: 'short' });
+      // The real LLMSemanticMatcher returns the full candidate Entity, whose
+      // description is NOT truncated.
+      const matcher = makeMockMatcher(async (subject, candidates) => {
+        if (subject.id !== dupId) return { matched: false, confidence: 0 };
+        const survivor = candidates.find((c) => c.id === keepId);
+        return survivor !== undefined
+          ? { matched: true, survivor, confidence: 0.95 }
+          : { matched: false, confidence: 0 };
+      });
+
+      const result = await resolveEntities(ctx.store, {
+        llmMatcher: matcher,
+        provenance: PROV,
+        classes: ['Observation'],
+      });
+
+      expect(result.errors).toEqual([]);
+      expect(result.merges.length).toBe(1);
+      expect([result.merges[0].survivorId, result.merges[0].duplicateId].sort())
+        .toEqual([keepId, dupId].sort());
+    } finally {
+      await cleanup(ctx);
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Test K: Tie-break on duplicate name+description (deterministic lex-id)
   // -------------------------------------------------------------------------
   test('K: tie-break — duplicate name+description picks LOWEST lex-id', async () => {
