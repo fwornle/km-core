@@ -329,12 +329,20 @@ function lookupSurvivorInCandidatePool(
   }
   // Build a reverse-lookup keyed by name+description (the OKM-style
   // matchedTo contract). Exclude the subject itself by id — same logical
-  // entity is not a duplicate of itself.
+  // entity is not a duplicate of itself. Candidate summaries hold the
+  // description truncated to SUMMARY_DESCRIPTION_TRUNCATION while the
+  // matcher returns the full Entity, so compare at the same length —
+  // comparing full against truncated rejected every genuine match whose
+  // description exceeded the cap as "unmatchable".
+  const survivorDescription = (survivor.description ?? '').slice(
+    0,
+    SUMMARY_DESCRIPTION_TRUNCATION,
+  );
   const matches = candidates.filter(
     (c) =>
       c.id !== subjectId &&
       c.name === survivor.name &&
-      c.description === survivor.description,
+      c.description === survivorDescription,
   );
   if (matches.length === 0) {
     // LLM hallucinated a name+description not in candidate pool, OR the
