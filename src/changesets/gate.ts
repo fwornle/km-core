@@ -8,6 +8,8 @@
 // decision and apply leaves a `proposed` record, never a silent write.
 
 import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { uuidv7 } from 'uuidv7';
 import type { GraphKMStore } from '../store/GraphKMStore.js';
 import type { BatchOp } from '../store/types.js';
@@ -23,8 +25,22 @@ import {
 
 const PREFIX = 'changeset';
 
+/**
+ * Statuses a person has to see or decided on. These are written to the
+ * journal; `applied` is not (the entity carries `metadata.changeset`, which
+ * travels in the JSON exports, so the audit trail survives without it).
+ */
+const JOURNALED: ReadonlySet<ChangeSetStatus> = new Set(['held', 'accepted', 'rejected', 'discarded', 'failed']);
+
 export interface CurationGateOptions {
   policy: CurationPolicy;
+  /**
+   * Directory for the durable copy of review-relevant changesets, one JSON
+   * file each. The store's LevelDB is a projection that can be rebuilt from
+   * the graph exports; without a journal a rebuild loses the review queue.
+   * Read back (and merged into the store) on first use.
+   */
+  journalDir?: string;
   /** Near-duplicate score for rules with `nearDuplicateAbove`. */
   similarity?: PolicyContext['similarity'];
   /** Clock, for tests. */
@@ -42,6 +58,8 @@ export class CurationGate extends EventEmitter {
   private policy: CurationPolicy;
   private readonly similarity?: PolicyContext['similarity'];
   private readonly now: () => Date;
+  private readonly journalDir?: string;
+  private restored: Promise<void> | null = null;
 
   constructor(
     private readonly store: GraphKMStore,
@@ -51,6 +69,36 @@ export class CurationGate extends EventEmitter {
     this.policy = opts.policy;
     this.similarity = opts.similarity;
     this.now = opts.now ?? (() => new Date());
+    this.journalDir = opts.journalDir;
+  }
+
+  /**
+   * Merge the journal into the store once: a changeset the store lacks, or
+   * holds in an older state, is taken from its file. Called before every
+   * read and write, so a rebuilt LevelDB gets its review queue back.
+   */
+  private restore(): Promise<void> {
+    if (!this.journalDir) return Promise.resolve();
+    if (!this.restored) {
+      this.restored = (async () => {
+        const dir = this.journalDir!;
+        if (!fs.existsSync(dir)) return;
+        for (const f of fs.readdirSync(dir)) {
+          if (!f.endsWith('.json')) continue;
+          let cs: ChangeSet;
+          try {
+            cs = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as ChangeSet;
+          } catch (err) {
+            process.stderr.write(`[km-core/changesets] journal file ${f} unreadable, skipped: ${err instanceof Error ? err.message : String(err)}\n`);
+            continue;
+          }
+          if (!cs || typeof cs.id !== 'string') continue;
+          const have = await this.store.records.getRecord<ChangeSet>(PREFIX, cs.id);
+          if (!have || rank(cs) > rank(have)) await this.store.records.putRecord(PREFIX, cs.id, cs);
+        }
+      })();
+    }
+    return this.restored;
   }
 
   get currentPolicy(): CurationPolicy {
@@ -65,6 +113,7 @@ export class CurationGate extends EventEmitter {
   /** Submit a changeset; returns it with its decision and final status. */
   async submit(input: ChangeSetInput): Promise<ChangeSet> {
     checkInput(input);
+    await this.restore();
     const cs: ChangeSet = {
       ...input,
       id: input.id ?? uuidv7(),
@@ -105,11 +154,13 @@ export class CurationGate extends EventEmitter {
   }
 
   async get(id: string): Promise<ChangeSet | undefined> {
+    await this.restore();
     return this.store.records.getRecord<ChangeSet>(PREFIX, id);
   }
 
   /** Newest first. */
   async list(filter: ListFilter = {}): Promise<ChangeSet[]> {
+    await this.restore();
     const statuses =
       filter.status === undefined ? undefined : Array.isArray(filter.status) ? filter.status : [filter.status];
     const all = await this.store.records.listRecords<ChangeSet>(PREFIX);
@@ -126,6 +177,7 @@ export class CurationGate extends EventEmitter {
 
   /** Count per status (cheap enough for a health check at our volumes). */
   async counts(): Promise<Record<ChangeSetStatus, number> & { heldOldestAt: string | null }> {
+    await this.restore();
     const out = {
       proposed: 0, applied: 0, held: 0, accepted: 0, rejected: 0, discarded: 0, failed: 0,
       heldOldestAt: null as string | null,
@@ -144,12 +196,14 @@ export class CurationGate extends EventEmitter {
    * cutoff (held ones are never compacted). Returns how many were removed.
    */
   async compact(olderThanDays = 90): Promise<number> {
+    await this.restore();
     const cutoff = new Date(this.now().getTime() - olderThanDays * 86_400_000).toISOString();
     let removed = 0;
     for (const cs of await this.store.records.listRecords<ChangeSet>(PREFIX)) {
       if (cs.status === 'held' || cs.status === 'proposed') continue;
       if (cs.createdAt < cutoff) {
         await this.store.records.deleteRecord(PREFIX, cs.id);
+        if (this.journalDir) fs.rmSync(path.join(this.journalDir, `${cs.id}.json`), { force: true });
         removed++;
       }
     }
@@ -182,9 +236,23 @@ export class CurationGate extends EventEmitter {
     return cs;
   }
 
-  private save(cs: ChangeSet): Promise<void> {
-    return this.store.records.putRecord(PREFIX, cs.id, cs);
+  private async save(cs: ChangeSet): Promise<void> {
+    await this.store.records.putRecord(PREFIX, cs.id, cs);
+    if (this.journalDir && JOURNALED.has(cs.status)) {
+      fs.mkdirSync(this.journalDir, { recursive: true });
+      const file = path.join(this.journalDir, `${cs.id}.json`);
+      const tmp = `${file}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(cs, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, file);
+    }
   }
+}
+
+/** How far along a changeset is; a journal copy only replaces an earlier state. */
+function rank(cs: ChangeSet): number {
+  if (cs.status === 'proposed') return 0;
+  if (cs.status === 'held') return 1;
+  return 2 + (cs.review ? 1 : 0);
 }
 
 /** Each written entity records the changeset it came from. */

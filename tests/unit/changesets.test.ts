@@ -367,3 +367,80 @@ describe('/api/v1/changesets', () => {
     expect((await request(app).get('/api/v1/changesets')).status).toBe(404);
   });
 });
+
+describe('CurationGate journal (review queue survives a rebuilt LevelDB)', () => {
+  let tmpdir: string;
+  let journalDir: string;
+
+  const openStore = async (db: string) => {
+    const s = new GraphKMStore({ dbPath: path.join(tmpdir, db), exportDir: path.join(tmpdir, 'exports'), debounceMs: 0 });
+    await s.open();
+    return s;
+  };
+
+  beforeEach(() => {
+    tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'km-core-journal-'));
+    journalDir = path.join(tmpdir, 'changesets');
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpdir, { recursive: true, force: true });
+  });
+
+  test('held, rejected and accepted are journaled; applied is not', async () => {
+    const store = await openStore('db1');
+    const gate = new CurationGate(store, { policy: POLICY, journalDir });
+    const applied = await gate.submit(input());
+    const held = await gate.submit(input({ source: 'agent' }));
+    expect(fs.existsSync(path.join(journalDir, `${applied.id}.json`))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(journalDir, `${held.id}.json`), 'utf8')).status).toBe('held');
+    await gate.reject(held.id, 'frank', 'no');
+    expect(JSON.parse(fs.readFileSync(path.join(journalDir, `${held.id}.json`), 'utf8')).status).toBe('rejected');
+    await store.close();
+  });
+
+  test('a fresh LevelDB gets the queue back from the journal', async () => {
+    const first = await openStore('db1');
+    const g1 = new CurationGate(first, { policy: POLICY, journalDir });
+    const held = await g1.submit(input({ source: 'agent' }));
+    const rejected = await g1.submit(input({ source: 'agent' }));
+    await g1.reject(rejected.id, 'frank');
+    await first.close();
+
+    // The LevelDB is a projection: a rebuild starts from an empty one.
+    const rebuilt = await openStore('db2');
+    const g2 = new CurationGate(rebuilt, { policy: POLICY, journalDir });
+    expect((await g2.list({ status: 'held' })).map((c) => c.id)).toEqual([held.id]);
+    expect((await g2.get(rejected.id))?.status).toBe('rejected');
+    expect(await g2.counts()).toMatchObject({ held: 1, rejected: 1 });
+    // And it can still be accepted after the rebuild.
+    await g2.accept(held.id, 'frank');
+    expect((await g2.get(held.id))?.status).toBe('accepted');
+    await rebuilt.close();
+  });
+
+  test('a journal copy never rolls a store record back', async () => {
+    const store = await openStore('db1');
+    const g1 = new CurationGate(store, { policy: POLICY, journalDir });
+    const held = await g1.submit(input({ source: 'agent' }));
+    // Stale journal copy: still says held.
+    const stale = fs.readFileSync(path.join(journalDir, `${held.id}.json`), 'utf8');
+    await g1.accept(held.id, 'frank');
+    fs.writeFileSync(path.join(journalDir, `${held.id}.json`), stale);
+    const g2 = new CurationGate(store, { policy: POLICY, journalDir });
+    expect((await g2.get(held.id))?.status).toBe('accepted');
+    await store.close();
+  });
+
+  test('compaction removes the journal file too', async () => {
+    const store = await openStore('db1');
+    let now = new Date('2026-01-01T00:00:00Z');
+    const gate = new CurationGate(store, { policy: POLICY, journalDir, now: () => now });
+    const held = await gate.submit(input({ source: 'agent' }));
+    await gate.reject(held.id, 'frank');
+    now = new Date('2026-12-01T00:00:00Z');
+    expect(await gate.compact(90)).toBe(1);
+    expect(fs.existsSync(path.join(journalDir, `${held.id}.json`))).toBe(false);
+    await store.close();
+  });
+});
