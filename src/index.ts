@@ -307,9 +307,9 @@ export type {
 
 // Changesets + curation policies (KM roadmap P1): every write as a
 // reviewable unit, applied / held / discarded by the KB's policy.
-export { CurationGate, evaluatePolicy, validatePolicy, CHANGESET_SOURCES, CHANGESET_KINDS } from './changesets/index.js';
+export { CurationGate, evaluatePolicy, validatePolicy, gatedStore, CHANGESET_SOURCES, CHANGESET_KINDS } from './changesets/index.js';
 export type {
-  CurationGateOptions, ListFilter, PolicyContext, PolicyResult,
+  CurationGateOptions, ListFilter, PolicyContext, PolicyResult, GatedStore, ChangeContext,
   ChangeSet, ChangeSetInput, ChangeSetSource, ChangeSetKind, ChangeSetStatus,
   ChangeSetEvidence, ChangeSetDecision, ChangeSetReview,
   CurationAction, CurationRule, CurationPolicy,

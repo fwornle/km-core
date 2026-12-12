@@ -1,0 +1,102 @@
+// gatedStore: writers keep their store calls; the calls become changesets.
+
+import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { GraphKMStore, CurationGate, gatedStore, validatePolicy, mintEntityId } from '../../src/index.js';
+
+const POLICY = validatePolicy({
+  kb: 't',
+  rules: [
+    { source: 'observation', action: 'apply' },
+    { source: 'agent', action: 'hold' },
+  ],
+});
+
+describe('gatedStore', () => {
+  let tmpdir: string;
+  let store: GraphKMStore;
+  let gate: CurationGate;
+
+  beforeEach(async () => {
+    tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'km-core-gated-'));
+    store = new GraphKMStore({ dbPath: path.join(tmpdir, 'db'), exportDir: path.join(tmpdir, 'ex'), debounceMs: 0 });
+    await store.open();
+    gate = new CurationGate(store, { policy: POLICY });
+  });
+
+  afterEach(async () => {
+    await store.close();
+    fs.rmSync(tmpdir, { recursive: true, force: true });
+  });
+
+  test('ungated: transparent', async () => {
+    const s = gatedStore(store, null, { source: 'observation' });
+    const id = await s.putEntity({ name: 'x', entityType: 'Insight' }, { skipOntologyCheck: true });
+    expect((await s.getEntity(id))?.name).toBe('x');
+    expect(s.lastChangeset).toBeNull();
+    expect(await gate.list()).toEqual([]);
+  });
+
+  test('each write becomes an applied changeset; the minted id is returned', async () => {
+    const s = gatedStore(store, gate, { source: 'observation', provenance: { runId: 'run-7' } });
+    const id = await s.putEntity({ name: 'x', entityType: 'Insight' }, { skipOntologyCheck: true });
+    expect((await store.getEntity(id))?.name).toBe('x');
+    expect(s.lastChangeset).toMatchObject({ status: 'applied', source: 'observation', kind: 'add', provenance: { runId: 'run-7' } });
+    await s.mergeAttributes(id, { description: 'd' });
+    expect(s.lastChangeset?.kind).toBe('update');
+    expect(await s.deleteEntity(id)).toBe(true);
+    expect(s.lastChangeset?.kind).toBe('delete');
+    expect(await s.deleteEntity(id)).toBe(false);
+    expect((await gate.list()).length).toBe(3);
+  });
+
+  test('held writes are not visible and deleteEntity reports false', async () => {
+    const existing = await store.putEntity({ name: 'keep', entityType: 'Insight' }, { skipOntologyCheck: true });
+    const s = gatedStore(store, gate, { source: 'agent' });
+    const id = await s.putEntity({ name: 'held', entityType: 'Insight' });
+    expect(await store.getEntity(id)).toBeUndefined();
+    expect(await s.deleteEntity(existing)).toBe(false);
+    expect(await store.getEntity(existing)).toBeDefined();
+    expect((await gate.list({ status: 'held' })).length).toBe(2);
+  });
+
+  test('unit() makes one changeset of an entity and its relations', async () => {
+    const s = gatedStore(store, gate, { source: 'observation' });
+    const anchor = await store.putEntity({ name: 'anchor', entityType: 'Insight' }, { skipOntologyCheck: true });
+    const { result, changeset } = await s.unit({ rationale: 'digest + links', groupId: 'g' }, async (tx) => {
+      const id = await tx.putEntity({ name: 'digest', entityType: 'Digest' });
+      await tx.addRelation({ from: id, to: anchor, type: 'summarizes' } as never);
+      return id;
+    });
+    expect(changeset).toMatchObject({ status: 'applied', rationale: 'digest + links', groupId: 'g' });
+    expect(changeset?.ops.map((o) => o.type)).toEqual(['putEntity', 'addRelation']);
+    expect((await store.findRelations({ from: result } as never)).length).toBe(1);
+  });
+
+  test('a held unit holds all of it', async () => {
+    const s = gatedStore(store, gate, { source: 'agent' });
+    const anchor = await store.putEntity({ name: 'anchor', entityType: 'Insight' }, { skipOntologyCheck: true });
+    const { result, changeset } = await s.unit({}, async (tx) => {
+      const id = await tx.putEntity({ name: 'p', entityType: 'Insight' });
+      await tx.addRelation({ from: id, to: anchor, type: 'related_to' } as never);
+      return id;
+    });
+    expect(changeset?.status).toBe('held');
+    expect(await store.getEntity(result)).toBeUndefined();
+    await gate.accept(changeset!.id, 'frank');
+    expect((await store.findRelations({ from: result } as never)).length).toBe(1);
+  });
+
+  test('a failed changeset throws like the direct call would', async () => {
+    const s = gatedStore(store, gate, { source: 'observation' });
+    await expect(s.addRelation({ from: mintEntityId(), to: mintEntityId(), type: 'x' } as never)).rejects.toThrow(/failed: .*does not exist/);
+  });
+
+  test('raw bypasses the gate', async () => {
+    const s = gatedStore(store, gate, { source: 'agent' });
+    const id = await s.raw.putEntity({ name: 'direct', entityType: 'Insight' }, { skipOntologyCheck: true });
+    expect(await store.getEntity(id)).toBeDefined();
+  });
+});

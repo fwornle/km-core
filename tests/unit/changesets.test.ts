@@ -244,6 +244,44 @@ describe('CurationGate', () => {
     expect(await gate.get(fresh.id)).toBeDefined();
   });
 
+  test('a relation to a node created in the same changeset applies', async () => {
+    const a = mintEntityId();
+    const b = mintEntityId();
+    const cs = await gate.submit(input({
+      ops: [
+        { type: 'putEntity', entity: { id: a, name: 'a', entityType: 'Insight' } },
+        { type: 'putEntity', entity: { id: b, name: 'b', entityType: 'Insight' } },
+        { type: 'addRelation', relation: { from: a, to: b, type: 'related_to' } as never },
+        { type: 'mergeAttributes', id: b, attributes: { description: 'merged' } },
+      ],
+    }));
+    expect(cs.status).toBe('applied');
+    expect((await store.findRelations({ from: a } as never)).length).toBe(1);
+    expect((await store.getEntity(b as never))?.description).toBe('merged');
+  });
+
+  test('a dangling relation fails the whole changeset before anything is written', async () => {
+    const a = mintEntityId();
+    const cs = await gate.submit(input({
+      ops: [
+        { type: 'putEntity', entity: { id: a, name: 'a', entityType: 'Insight' } },
+        { type: 'addRelation', relation: { from: a, to: mintEntityId(), type: 'related_to' } as never },
+      ],
+    }));
+    expect(cs.status).toBe('failed');
+    expect(cs.error).toMatch(/does not exist/);
+    expect(await store.getEntity(a as never)).toBeUndefined();
+  });
+
+  test('trusted delete accepts a legacy id, as deleteEntity does', async () => {
+    await store.putEntity({ id: 'legacy-123' as never, name: 'old', entityType: 'Insight' }, { skipOntologyCheck: true });
+    const strict = await gate.submit(input({ kind: 'update', source: 'migration', ops: [{ type: 'deleteEntity', id: 'legacy-123' as never }] }));
+    expect(strict.status).toBe('failed');
+    const trusted = await gate.submit(input({ kind: 'update', source: 'migration', ops: [{ type: 'deleteEntity', id: 'legacy-123' as never, trusted: true }] }));
+    expect(trusted.status).toBe('applied');
+    expect(await store.getEntity('legacy-123' as never)).toBeUndefined();
+  });
+
   test('graph keys are not reachable as records', async () => {
     await expect(store.records.putRecord('graph', 'state', {})).rejects.toThrow(/reserved/);
   });

@@ -31,9 +31,25 @@ export type BatchOp =
       entity: Partial<Entity> & { name: string; entityType: string };
       skipOntologyCheck?: boolean;
     }
-  | { type: 'deleteEntity'; id: EntityId }
-  | { type: 'addRelation'; relation: Relation }
-  | { type: 'removeRelation'; relation: Relation };
+  | {
+      type: 'deleteEntity';
+      id: EntityId;
+      /** Accept a non-v7 (legacy) id, as the single-call `deleteEntity` does. */
+      trusted?: boolean;
+    }
+  | {
+      type: 'addRelation';
+      relation: Relation;
+      /** Accept non-v7 (legacy) endpoint ids, as `addRelation` does. */
+      trusted?: boolean;
+    }
+  | { type: 'removeRelation'; relation: Relation; trusted?: boolean }
+  | {
+      /** `GraphKMStore.mergeAttributes` as a batch op (no re-validation). */
+      type: 'mergeAttributes';
+      id: EntityId;
+      attributes: Partial<Entity>;
+    };
 
 /**
  * Predicate object for `store.iterate(filter)` (D-18). v0.1 ships these

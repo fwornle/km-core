@@ -17,3 +17,5 @@ export type {
   CurationRule,
   CurationPolicy,
 } from './types.js';
+export { gatedStore } from './gated-store.js';
+export type { GatedStore, ChangeContext } from './gated-store.js';
