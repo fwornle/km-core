@@ -55,7 +55,7 @@ describe('gatedStore', () => {
   test('held writes are not visible and deleteEntity reports false', async () => {
     const existing = await store.putEntity({ name: 'keep', entityType: 'Insight' }, { skipOntologyCheck: true });
     const s = gatedStore(store, gate, { source: 'agent' });
-    const id = await s.putEntity({ name: 'held', entityType: 'Insight' });
+    const id = await s.putEntity({ name: 'held', entityType: 'Insight' }, { skipOntologyCheck: true });
     expect(await store.getEntity(id)).toBeUndefined();
     expect(await s.deleteEntity(existing)).toBe(false);
     expect(await store.getEntity(existing)).toBeDefined();
@@ -66,7 +66,7 @@ describe('gatedStore', () => {
     const s = gatedStore(store, gate, { source: 'observation' });
     const anchor = await store.putEntity({ name: 'anchor', entityType: 'Insight' }, { skipOntologyCheck: true });
     const { result, changeset } = await s.unit({ rationale: 'digest + links', groupId: 'g' }, async (tx) => {
-      const id = await tx.putEntity({ name: 'digest', entityType: 'Digest' });
+      const id = await tx.putEntity({ name: 'digest', entityType: 'Digest' }, { skipOntologyCheck: true });
       await tx.addRelation({ from: id, to: anchor, type: 'summarizes' } as never);
       return id;
     });
@@ -79,7 +79,7 @@ describe('gatedStore', () => {
     const s = gatedStore(store, gate, { source: 'agent' });
     const anchor = await store.putEntity({ name: 'anchor', entityType: 'Insight' }, { skipOntologyCheck: true });
     const { result, changeset } = await s.unit({}, async (tx) => {
-      const id = await tx.putEntity({ name: 'p', entityType: 'Insight' });
+      const id = await tx.putEntity({ name: 'p', entityType: 'Insight' }, { skipOntologyCheck: true });
       await tx.addRelation({ from: id, to: anchor, type: 'related_to' } as never);
       return id;
     });
@@ -92,6 +92,20 @@ describe('gatedStore', () => {
   test('a failed changeset throws like the direct call would', async () => {
     const s = gatedStore(store, gate, { source: 'observation' });
     await expect(s.addRelation({ from: mintEntityId(), to: mintEntityId(), type: 'x' } as never)).rejects.toThrow(/failed: .*does not exist/);
+  });
+
+  test('a strict put keeps the D-32 provenance stamp; no provenance throws as directly', async () => {
+    const s = gatedStore(store, gate, { source: 'observation' });
+    const stamp = { provider: 'wave', model: 'm', runId: 'run-1', timestamp: '2026-12-12T00:00:00.000Z' };
+    const id = await s.putEntity({ name: 'c', entityType: 'Component' }, { provenance: stamp });
+    const prov = (await store.getEntity(id))?.metadata?.provenance as { createdBy: unknown; confirmationCount: number };
+    expect(prov.createdBy).toEqual(stamp);
+    expect(prov.confirmationCount).toBe(1);
+    await s.putEntity({ id, name: 'c', entityType: 'Component' }, { provenance: { ...stamp, runId: 'run-2' } });
+    const again = (await store.getEntity(id))?.metadata?.provenance as { lastConfirmedBy: { runId: string }; confirmationCount: number };
+    expect(again.confirmationCount).toBe(2);
+    expect(again.lastConfirmedBy.runId).toBe('run-2');
+    await expect(s.putEntity({ name: 'x', entityType: 'Insight' })).rejects.toThrow(/D-30/);
   });
 
   test('raw bypasses the gate', async () => {
