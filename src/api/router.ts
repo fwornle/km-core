@@ -33,6 +33,8 @@ import { queryRoutes } from './handlers/query.js';
 import { ontologyRoutes } from './handlers/ontology.js';
 import { clusterRoutes } from './handlers/clusters.js';
 import { snapshotRoutes } from './handlers/snapshots.js';
+import { changesetRoutes } from './handlers/changesets.js';
+import type { CurationGate } from '../changesets/gate.js';
 
 // ----------------------------------------------------------------------------
 // Public types
@@ -84,6 +86,9 @@ export interface KmCoreRouterOptions {
    *  consumer with its own restore (OKM's git-based /api/okm/restore) does.
    *  Called per request; omitted = always null. */
   activeSnapshot?: () => unknown;
+  /** The KB's curation gate. When given, /changesets routes are registered
+   *  (submit, list, accept, reject); without it they are absent. */
+  curation?: CurationGate;
 }
 
 /**
@@ -165,6 +170,7 @@ export function createKMRoutes(
     ...ontologyRoutes(store, opts),
     ...clusterRoutes(store),
     ...snapshotRoutes(store, opts),
+    ...changesetRoutes(opts),
   ];
 }
 

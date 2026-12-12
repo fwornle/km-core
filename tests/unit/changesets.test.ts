@@ -1,0 +1,369 @@
+// Changesets: policy evaluation, the curation gate (apply / hold / discard,
+// accept / reject, failure), persistence across reopen, and the
+// /api/v1/changesets routes.
+
+import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import express, { Router } from 'express';
+import request from 'supertest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import {
+  GraphKMStore,
+  CurationGate,
+  evaluatePolicy,
+  validatePolicy,
+  mintEntityId,
+  type ChangeSet,
+  type ChangeSetInput,
+  type CurationPolicy,
+} from '../../src/index.js';
+import { createKmCoreRouter } from '../../src/api/index.js';
+
+const PROV = { provider: 'test', model: 'm', runId: 'r1', timestamp: '2026-12-12T00:00:00.000Z' };
+
+const POLICY: CurationPolicy = validatePolicy({
+  kb: 'coding',
+  rules: [
+    { source: 'observation', kind: 'add', action: 'apply' },
+    { source: 'consolidation', kind: 'add', nearDuplicateAbove: 0.9, action: 'hold', reason: 'near-duplicate' },
+    { source: 'consolidation', kind: 'add', action: 'apply' },
+    { kind: ['merge', 'supersede', 'delete'], action: 'hold' },
+    { source: 'wave-analysis', layer: ['L0', 'L1', 'L2'], action: 'hold' },
+    { source: 'wave-analysis', layer: 'L3', action: 'apply' },
+    { source: 'gap-miner', entityType: 'Noise', action: 'discard' },
+    { source: ['migration', 'human'], action: 'apply' },
+  ],
+});
+
+function input(over: Partial<ChangeSetInput> = {}): ChangeSetInput {
+  return {
+    source: 'observation',
+    kind: 'add',
+    ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'A thing', entityType: 'Insight' } }],
+    provenance: PROV,
+    rationale: 'seen in session',
+    evidence: [],
+    ...over,
+  } as ChangeSetInput;
+}
+
+const asCs = (i: ChangeSetInput): ChangeSet =>
+  ({ ...i, id: 'x', createdAt: '', status: 'proposed' }) as ChangeSet;
+
+describe('evaluatePolicy', () => {
+  test('first matching rule wins', async () => {
+    const r = await evaluatePolicy(POLICY, asCs(input()));
+    expect(r).toMatchObject({ action: 'apply', rule: 0 });
+  });
+
+  test('no match falls back to hold', async () => {
+    const r = await evaluatePolicy(POLICY, asCs(input({ source: 'agent' })));
+    expect(r).toMatchObject({ action: 'hold', rule: -1 });
+  });
+
+  test('policy default overrides hold', async () => {
+    const r = await evaluatePolicy({ ...POLICY, default: 'discard' }, asCs(input({ source: 'agent' })));
+    expect(r.action).toBe('discard');
+  });
+
+  test('near-duplicate rule applies only above the threshold', async () => {
+    const cs = asCs(input({ source: 'consolidation' }));
+    expect(await evaluatePolicy(POLICY, cs, { similarity: async () => 0.95 }))
+      .toMatchObject({ action: 'hold', rule: 1, similarity: 0.95, reason: 'near-duplicate' });
+    expect(await evaluatePolicy(POLICY, cs, { similarity: async () => 0.5 }))
+      .toMatchObject({ action: 'apply', rule: 2, similarity: 0.5 });
+  });
+
+  test('near-duplicate rule is skipped when no similarity is available', async () => {
+    const r = await evaluatePolicy(POLICY, asCs(input({ source: 'consolidation' })));
+    expect(r).toMatchObject({ action: 'apply', rule: 2 });
+    expect(r.similarity).toBeUndefined();
+  });
+
+  test('similarity is computed once', async () => {
+    let calls = 0;
+    const policy = validatePolicy({
+      kb: 't',
+      rules: [
+        { source: 'consolidation', nearDuplicateAbove: 0.99, action: 'discard' },
+        { source: 'consolidation', nearDuplicateAbove: 0.9, action: 'hold' },
+      ],
+    });
+    await evaluatePolicy(policy, asCs(input({ source: 'consolidation' })), { similarity: async () => { calls++; return 0.5; } });
+    expect(calls).toBe(1);
+  });
+
+  test('layer and entityType rules', async () => {
+    expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis', layer: 'L1' })))).action).toBe('hold');
+    expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis', layer: 'L3' })))).action).toBe('apply');
+    // wave-analysis without a layer matches neither rule → default hold
+    expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis' })))).rule).toBe(-1);
+    const noise = input({
+      source: 'gap-miner',
+      ops: [{ type: 'putEntity', entity: { name: 'n', entityType: 'Noise' } }],
+    });
+    expect((await evaluatePolicy(POLICY, asCs(noise))).action).toBe('discard');
+  });
+
+  test('kind lists match merge/supersede/delete before source rules', async () => {
+    const r = await evaluatePolicy(POLICY, asCs(input({ source: 'migration', kind: 'delete' })));
+    expect(r).toMatchObject({ action: 'hold', rule: 3 });
+  });
+});
+
+describe('validatePolicy', () => {
+  test('rejects unknown sources, actions and keys', () => {
+    expect(() => validatePolicy({ kb: 'x', rules: [{ source: 'robot', action: 'apply' }] })).toThrow(/rules.0.source/);
+    expect(() => validatePolicy({ kb: 'x', rules: [{ action: 'maybe' }] })).toThrow(/rules.0.action/);
+    expect(() => validatePolicy({ kb: 'x', rules: [{ action: 'apply', sauce: 1 }] })).toThrow(/invalid curation policy/);
+    expect(() => validatePolicy({ rules: [] })).toThrow(/kb/);
+  });
+});
+
+describe('CurationGate', () => {
+  let tmpdir: string;
+  let store: GraphKMStore;
+  let gate: CurationGate;
+
+  const open = async () => {
+    store = new GraphKMStore({
+      dbPath: path.join(tmpdir, 'leveldb'),
+      exportDir: path.join(tmpdir, 'exports'),
+      debounceMs: 0,
+    });
+    await store.open();
+    gate = new CurationGate(store, { policy: POLICY });
+  };
+
+  beforeEach(async () => {
+    tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'km-core-changesets-'));
+    await open();
+  });
+
+  afterEach(async () => {
+    await store.close();
+    fs.rmSync(tmpdir, { recursive: true, force: true });
+  });
+
+  test('apply writes the ops and stamps the changeset on the entity', async () => {
+    const i = input();
+    const cs = await gate.submit(i);
+    expect(cs.status).toBe('applied');
+    expect(cs.decision?.action).toBe('apply');
+    const id = (i.ops[0] as { entity: { id: string } }).entity.id;
+    const e = await store.getEntity(id as never);
+    expect(e?.name).toBe('A thing');
+    expect(e?.metadata?.changeset).toEqual({ id: cs.id, source: 'observation' });
+  });
+
+  test('hold stores the changeset and writes nothing until accepted', async () => {
+    const i = input({ source: 'agent' });
+    const id = (i.ops[0] as { entity: { id: string } }).entity.id;
+    const held = await gate.submit(i);
+    expect(held.status).toBe('held');
+    expect(await store.getEntity(id as never)).toBeUndefined();
+
+    const accepted = await gate.accept(held.id, 'frank', 'looks right');
+    expect(accepted.status).toBe('accepted');
+    expect(accepted.review).toMatchObject({ by: 'frank', note: 'looks right' });
+    expect((await store.getEntity(id as never))?.name).toBe('A thing');
+  });
+
+  test('reject leaves the graph untouched', async () => {
+    const i = input({ source: 'agent' });
+    const id = (i.ops[0] as { entity: { id: string } }).entity.id;
+    const held = await gate.submit(i);
+    const rejected = await gate.reject(held.id, 'frank', 'wrong');
+    expect(rejected.status).toBe('rejected');
+    expect(await store.getEntity(id as never)).toBeUndefined();
+    await expect(gate.accept(held.id, 'frank')).rejects.toThrow(/rejected, not held/);
+  });
+
+  test('discard writes nothing', async () => {
+    const cs = await gate.submit(input({
+      source: 'gap-miner',
+      ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'n', entityType: 'Noise' } }],
+    }));
+    expect(cs.status).toBe('discarded');
+    expect(await store.countByOntologyClass('Noise')).toBe(0);
+  });
+
+  test('a failing apply is recorded as failed, nothing half-written', async () => {
+    const cs = await gate.submit(input({
+      ops: [
+        { type: 'putEntity', entity: { id: mintEntityId(), name: 'ok', entityType: 'Insight' } },
+        { type: 'deleteEntity', id: 'not-a-uuid' as never },
+      ],
+    }));
+    expect(cs.status).toBe('failed');
+    expect(cs.error).toMatch(/./);
+    let n = 0;
+    for await (const _ of store.iterate()) n++;
+    expect(n).toBe(0);
+  });
+
+  test('input is checked', async () => {
+    await expect(gate.submit(input({ ops: [] }))).rejects.toThrow(/no ops/);
+    await expect(gate.submit(input({ rationale: ' ' }))).rejects.toThrow(/rationale/);
+    await expect(gate.submit(input({ source: 'robot' as never }))).rejects.toThrow(/unknown changeset source/);
+    await expect(gate.submit(input({ provenance: { provider: 'x' } as never }))).rejects.toThrow(/provenance/);
+  });
+
+  test('duplicate ids are refused', async () => {
+    await gate.submit(input({ id: 'fixed-id', source: 'agent' }));
+    await expect(gate.submit(input({ id: 'fixed-id' }))).rejects.toThrow(/already exists/);
+  });
+
+  test('list filters, newest first; counts; survives reopen', async () => {
+    const a = await gate.submit(input());
+    const b = await gate.submit(input({ source: 'agent', groupId: 'g1' }));
+    const c = await gate.submit(input({ source: 'agent', groupId: 'g1' }));
+    expect((await gate.list()).map((x) => x.id)).toEqual([c.id, b.id, a.id]);
+    expect((await gate.list({ status: 'held' })).map((x) => x.id)).toEqual([c.id, b.id]);
+    expect((await gate.list({ groupId: 'g1', limit: 1 })).map((x) => x.id)).toEqual([c.id]);
+    expect(await gate.counts()).toMatchObject({ applied: 1, held: 2, heldOldestAt: b.createdAt });
+
+    await store.close();
+    await open();
+    expect((await gate.list({ status: 'held' })).length).toBe(2);
+    expect((await gate.get(a.id))?.status).toBe('applied');
+  });
+
+  test('compact drops old finished changesets, never held ones', async () => {
+    let now = new Date('2026-01-01T00:00:00Z');
+    gate = new CurationGate(store, { policy: POLICY, now: () => now });
+    const old = await gate.submit(input());
+    const heldOld = await gate.submit(input({ source: 'agent' }));
+    now = new Date('2026-12-01T00:00:00Z');
+    const fresh = await gate.submit(input());
+    expect(await gate.compact(90)).toBe(1);
+    expect(await gate.get(old.id)).toBeUndefined();
+    expect(await gate.get(heldOld.id)).toBeDefined();
+    expect(await gate.get(fresh.id)).toBeDefined();
+  });
+
+  test('a relation to a node created in the same changeset applies', async () => {
+    const a = mintEntityId();
+    const b = mintEntityId();
+    const cs = await gate.submit(input({
+      ops: [
+        { type: 'putEntity', entity: { id: a, name: 'a', entityType: 'Insight' } },
+        { type: 'putEntity', entity: { id: b, name: 'b', entityType: 'Insight' } },
+        { type: 'addRelation', relation: { from: a, to: b, type: 'related_to' } as never },
+        { type: 'mergeAttributes', id: b, attributes: { description: 'merged' } },
+      ],
+    }));
+    expect(cs.status).toBe('applied');
+    expect((await store.findRelations({ from: a } as never)).length).toBe(1);
+    expect((await store.getEntity(b as never))?.description).toBe('merged');
+  });
+
+  test('a dangling relation fails the whole changeset before anything is written', async () => {
+    const a = mintEntityId();
+    const cs = await gate.submit(input({
+      ops: [
+        { type: 'putEntity', entity: { id: a, name: 'a', entityType: 'Insight' } },
+        { type: 'addRelation', relation: { from: a, to: mintEntityId(), type: 'related_to' } as never },
+      ],
+    }));
+    expect(cs.status).toBe('failed');
+    expect(cs.error).toMatch(/does not exist/);
+    expect(await store.getEntity(a as never)).toBeUndefined();
+  });
+
+  test('trusted delete accepts a legacy id, as deleteEntity does', async () => {
+    await store.putEntity({ id: 'legacy-123' as never, name: 'old', entityType: 'Insight' }, { skipOntologyCheck: true });
+    const strict = await gate.submit(input({ kind: 'update', source: 'migration', ops: [{ type: 'deleteEntity', id: 'legacy-123' as never }] }));
+    expect(strict.status).toBe('failed');
+    const trusted = await gate.submit(input({ kind: 'update', source: 'migration', ops: [{ type: 'deleteEntity', id: 'legacy-123' as never, trusted: true }] }));
+    expect(trusted.status).toBe('applied');
+    expect(await store.getEntity('legacy-123' as never)).toBeUndefined();
+  });
+
+  test('graph keys are not reachable as records', async () => {
+    await expect(store.records.putRecord('graph', 'state', {})).rejects.toThrow(/reserved/);
+  });
+});
+
+describe('/api/v1/changesets', () => {
+  let tmpdir: string;
+  let store: GraphKMStore;
+  let app: express.Express;
+
+  const mount = (readOnly = false) => {
+    app = express();
+    app.use(express.json());
+    const r = Router();
+    createKmCoreRouter(store, r, { curation: new CurationGate(store, { policy: POLICY }), readOnly });
+    app.use('/api/v1', r);
+  };
+
+  beforeEach(async () => {
+    tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'km-core-changesets-api-'));
+    store = new GraphKMStore({
+      dbPath: path.join(tmpdir, 'leveldb'),
+      exportDir: path.join(tmpdir, 'exports'),
+      debounceMs: 0,
+    });
+    await store.open();
+    mount();
+  });
+
+  afterEach(async () => {
+    await store.close();
+    fs.rmSync(tmpdir, { recursive: true, force: true });
+  });
+
+  test('submit → held → accept', async () => {
+    const sub = await request(app).post('/api/v1/changesets').send(input({ source: 'agent' }));
+    expect(sub.status).toBe(201);
+    expect(sub.body.data.status).toBe('held');
+    const id = sub.body.data.id;
+
+    const list = await request(app).get('/api/v1/changesets?status=held');
+    expect(list.body.data.map((c: ChangeSet) => c.id)).toEqual([id]);
+
+    const summary = await request(app).get('/api/v1/changesets/summary');
+    expect(summary.body.data).toMatchObject({ kb: 'coding', held: 1 });
+
+    const acc = await request(app).post(`/api/v1/changesets/${id}/accept`).set('x-reviewer', 'frank').send({});
+    expect(acc.status).toBe(200);
+    expect(acc.body.data).toMatchObject({ status: 'accepted', review: { by: 'frank' } });
+
+    const again = await request(app).post(`/api/v1/changesets/${id}/reject`).send({ by: 'frank' });
+    expect(again.status).toBe(409);
+  });
+
+  test('bad input is a 500 envelope, unknown id a 404', async () => {
+    const bad = await request(app).post('/api/v1/changesets').send({ source: 'agent' });
+    expect(bad.body.success).toBe(false);
+    expect((await request(app).get('/api/v1/changesets/nope')).status).toBe(404);
+    expect((await request(app).post('/api/v1/changesets/nope/accept').send({})).status).toBe(404);
+  });
+
+  test('bulk accept reports per id', async () => {
+    const a = (await request(app).post('/api/v1/changesets').send(input({ source: 'agent' }))).body.data.id;
+    const b = (await request(app).post('/api/v1/changesets').send(input())).body.data.id; // applied
+    const res = await request(app).post('/api/v1/changesets/accept-bulk').send({ ids: [a, b], by: 'frank' });
+    expect(res.body.data).toEqual([
+      { id: a, status: 'accepted' },
+      expect.objectContaining({ id: b, status: 'error' }),
+    ]);
+  });
+
+  test('readOnly keeps the read routes only', async () => {
+    mount(true);
+    expect((await request(app).get('/api/v1/changesets')).status).toBe(200);
+    expect((await request(app).post('/api/v1/changesets').send(input())).status).toBe(404);
+  });
+
+  test('no gate, no routes', async () => {
+    app = express();
+    const r = Router();
+    createKmCoreRouter(store, r, {});
+    app.use('/api/v1', r);
+    expect((await request(app).get('/api/v1/changesets')).status).toBe(404);
+  });
+});

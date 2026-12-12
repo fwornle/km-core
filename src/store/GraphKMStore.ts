@@ -65,6 +65,7 @@ import { EventEmitter } from 'node:events';
 import { mintEntityId } from '../ids/mint.js';
 import { parseEntityId } from '../ids/parse.js';
 import { PersistenceManager } from './persistence.js';
+import type { RecordStore } from './persistence.js';
 import { Exporter } from './exporter.js';
 import { type ExportLayout, TOMBSTONE_META_KEYS } from './layout.js';
 import {
@@ -246,6 +247,14 @@ export class GraphKMStore extends EventEmitter {
    */
   get ontology(): OntologyRegistry | undefined {
     return this.registry;
+  }
+
+  /**
+   * Keyed records stored in this store's LevelDB next to the graph
+   * (changesets use it). Each write is durable immediately.
+   */
+  get records(): RecordStore {
+    return this.persistence;
   }
 
   /**
@@ -1311,10 +1320,40 @@ export class GraphKMStore extends EventEmitter {
           }
         }
       } else if (op.type === 'deleteEntity') {
-        parseEntityId(op.id as unknown as string);
+        if (op.trusted !== true) parseEntityId(op.id as unknown as string);
       } else if (op.type === 'addRelation' || op.type === 'removeRelation') {
-        parseEntityId(op.relation.from as unknown as string);
-        parseEntityId(op.relation.to as unknown as string);
+        if (op.trusted !== true) {
+          parseEntityId(op.relation.from as unknown as string);
+          parseEntityId(op.relation.to as unknown as string);
+        }
+      }
+    }
+
+    // Phase 1b: every node an op relies on must exist now or be put by an
+    // earlier op of this batch (and not deleted in between). Checked up
+    // front so a dangling relation fails the WHOLE batch before anything is
+    // applied, instead of throwing half-way through phase 2.
+    const present = (id: string, added: Set<string>, dropped: Set<string>) =>
+      !dropped.has(id) && (added.has(id) || this.graph.hasNode(id));
+    {
+      const added = new Set<string>();
+      const dropped = new Set<string>();
+      for (const op of ops) {
+        if (op.type === 'putEntity') {
+          if (op.entity.id) { added.add(String(op.entity.id)); dropped.delete(String(op.entity.id)); }
+        } else if (op.type === 'deleteEntity') {
+          dropped.add(String(op.id)); added.delete(String(op.id));
+        } else if (op.type === 'addRelation') {
+          for (const end of [op.relation.from, op.relation.to]) {
+            if (!present(String(end), added, dropped)) {
+              throw new Error(`batch: relation ${String(op.relation.from)} -${op.relation.type}-> ${String(op.relation.to)} names a node that does not exist: ${String(end)}`);
+            }
+          }
+        } else if (op.type === 'mergeAttributes') {
+          if (!present(String(op.id), added, dropped)) {
+            throw new Error(`batch: mergeAttributes on a node that does not exist: ${String(op.id)}`);
+          }
+        }
       }
     }
 
@@ -1330,6 +1369,8 @@ export class GraphKMStore extends EventEmitter {
         await this.putEntity(op.entity, { skipOntologyCheck: true });
       } else if (op.type === 'deleteEntity') {
         await this.deleteEntity(op.id);
+      } else if (op.type === 'mergeAttributes') {
+        await this.mergeAttributes(op.id, op.attributes);
       } else if (op.type === 'addRelation') {
         await this.addRelation(op.relation);
       } else if (op.type === 'removeRelation') {

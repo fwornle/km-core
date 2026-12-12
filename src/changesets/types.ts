@@ -1,0 +1,126 @@
+// Changesets: every write to a knowledge graph as one reviewable unit.
+//
+// A writer no longer calls `putEntity` / `batch` itself. It builds a
+// ChangeSet (the same BatchOps it would have applied, plus who proposes it
+// and why) and submits it to a CurationGate. The KB's curation policy then
+// applies it, holds it for a human, or discards it.
+
+import type { BatchOp } from '../store/types.js';
+import type { ProvenanceStamp } from '../types/entity.js';
+
+export const CHANGESET_SOURCES = [
+  'observation',
+  'consolidation',
+  'wave-analysis',
+  'okb-ingest',
+  'rca',
+  'verifier',
+  'gap-miner',
+  'agent',
+  'human',
+  'migration',
+] as const;
+export type ChangeSetSource = (typeof CHANGESET_SOURCES)[number];
+
+export const CHANGESET_KINDS = [
+  'add',
+  'update',
+  'merge',
+  'supersede',
+  'delete',
+  'reclassify',
+  'ontology',
+] as const;
+export type ChangeSetKind = (typeof CHANGESET_KINDS)[number];
+
+/**
+ * proposed → applied            (policy: apply)
+ * proposed → held → accepted    (a reviewer accepts; the ops are applied then)
+ *                 → rejected
+ * proposed → discarded          (policy: discard)
+ * proposed → failed             (apply threw; nothing was written)
+ */
+export type ChangeSetStatus =
+  | 'proposed'
+  | 'applied'
+  | 'held'
+  | 'accepted'
+  | 'rejected'
+  | 'discarded'
+  | 'failed';
+
+/** One piece of evidence behind a proposal: a session line, a capture, a URL. */
+export interface ChangeSetEvidence {
+  kind: string;
+  ref: string;
+  excerpt?: string;
+}
+
+export interface ChangeSetDecision {
+  action: CurationAction;
+  /** Index of the matching rule in the policy, or -1 for the default. */
+  rule: number;
+  reason: string;
+  /** The near-duplicate score, when a rule asked for one. */
+  similarity?: number;
+  at: string;
+}
+
+export interface ChangeSetReview {
+  by: string;
+  at: string;
+  note?: string;
+}
+
+export interface ChangeSet {
+  id: string;
+  source: ChangeSetSource;
+  kind: ChangeSetKind;
+  ops: BatchOp[];
+  provenance: ProvenanceStamp;
+  rationale: string;
+  evidence: ChangeSetEvidence[];
+  /** Groups changesets reviewed together, e.g. one wave-analysis run. */
+  groupId?: string;
+  /** Layer the change touches (L0–L3 for the coding KB), when known. */
+  layer?: string;
+  createdAt: string;
+  status: ChangeSetStatus;
+  decision?: ChangeSetDecision;
+  review?: ChangeSetReview;
+  appliedAt?: string;
+  error?: string;
+}
+
+/** What a writer hands to `submit()`: everything but the bookkeeping. */
+export type ChangeSetInput = Omit<
+  ChangeSet,
+  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error'
+> & { id?: string };
+
+export type CurationAction = 'apply' | 'hold' | 'discard';
+
+/**
+ * One policy rule. Every field that is present must match; absent fields
+ * match anything. First matching rule wins.
+ */
+export interface CurationRule {
+  source?: ChangeSetSource | ChangeSetSource[];
+  kind?: ChangeSetKind | ChangeSetKind[];
+  /** Matches when ANY put op's entityType is listed. */
+  entityType?: string | string[];
+  /** Matches the changeset's `layer`. */
+  layer?: string | string[];
+  /** Matches only when the caller-supplied similarity is above this. */
+  nearDuplicateAbove?: number;
+  action: CurationAction;
+  reason?: string;
+}
+
+export interface CurationPolicy {
+  /** Name of the KB the policy governs (for messages only). */
+  kb: string;
+  rules: CurationRule[];
+  /** When no rule matches. Default `hold`. */
+  default?: CurationAction;
+}
