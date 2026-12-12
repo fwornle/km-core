@@ -123,10 +123,16 @@ export function gatedStore(
   const overrides = {
     async putEntity(entity: Partial<Entity> & { name: string; entityType: string }, opts?: PutEntityOpts): Promise<EntityId> {
       if (!gate) return store.putEntity(entity, opts);
+      // Same contract as the single call: the strict path needs provenance.
+      if (opts?.skipOntologyCheck !== true && !opts?.provenance) {
+        throw new Error('putEntity requires opts.provenance (D-30): caller MUST supply ProvenanceStamp source');
+      }
       const id = (entity.id ?? mintEntityId()) as EntityId;
-      // The gate applies puts on km-core's trusted path, like every writer
-      // in coding and OKM does today (skipOntologyCheck: true).
-      await write({ type: 'putEntity', entity: { ...entity, id }, skipOntologyCheck: opts?.skipOntologyCheck ?? true });
+      await write({
+        type: 'putEntity',
+        entity: { ...entity, id },
+        ...(opts?.skipOntologyCheck === true ? { skipOntologyCheck: true } : { provenance: opts!.provenance }),
+      });
       return id;
     },
     async addRelation(relation: Relation, opts?: { allowSelfReference?: boolean; allowDuplicate?: boolean }): Promise<void> {

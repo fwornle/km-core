@@ -1366,7 +1366,14 @@ export class GraphKMStore extends EventEmitter {
         // individual putEntity bypasses re-validation AND the D-30
         // provenance requirement. Phase 42 may widen BatchOp to carry
         // { provenance } when callers need per-op stamping.
-        await this.putEntity(op.entity, { skipOntologyCheck: true });
+        // A strict op carrying provenance takes the strict path so the D-32
+        // stamp (createdBy / lastConfirmedBy / confirmationCount) is kept;
+        // validation already ran above, re-running it is cheap.
+        if (op.provenance && op.skipOntologyCheck !== true) {
+          await this.putEntity(op.entity, { provenance: op.provenance });
+        } else {
+          await this.putEntity(op.entity, { skipOntologyCheck: true });
+        }
       } else if (op.type === 'deleteEntity') {
         await this.deleteEntity(op.id);
       } else if (op.type === 'mergeAttributes') {

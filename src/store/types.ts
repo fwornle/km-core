@@ -30,6 +30,10 @@ export type BatchOp =
       type: 'putEntity';
       entity: Partial<Entity> & { name: string; entityType: string };
       skipOntologyCheck?: boolean;
+      /** Writer-side stamp (D-30/D-32). When given on a strict op, the put
+       *  records createdBy / lastConfirmedBy / confirmationCount exactly as
+       *  the single-call `putEntity(entity, { provenance })` does. */
+      provenance?: ProvenanceStamp;
     }
   | {
       type: 'deleteEntity';
