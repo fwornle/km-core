@@ -305,4 +305,53 @@ export class PersistenceManager {
   async close(): Promise<void> {
     await this.db.close();
   }
+
+  // ------------------------------------------------------------------
+  // Keyed records next to the graph (changesets and similar). Unlike the
+  // graph, which is persisted as one value on close, every record write is
+  // durable at once. Keys are `<prefix>:<id>`; `graph:` is reserved.
+  // ------------------------------------------------------------------
+
+  private async ensureOpen(): Promise<void> {
+    if (this.db.status === 'opening' || this.db.status === 'closed') await this.db.open();
+  }
+
+  private static recordKey(prefix: string, id: string): string {
+    if (prefix === 'graph') throw new Error("record prefix 'graph' is reserved");
+    return `${prefix}:${id}`;
+  }
+
+  async putRecord(prefix: string, id: string, value: unknown): Promise<void> {
+    await this.ensureOpen();
+    await this.db.put(PersistenceManager.recordKey(prefix, id), JSON.stringify(value));
+  }
+
+  async getRecord<T>(prefix: string, id: string): Promise<T | undefined> {
+    await this.ensureOpen();
+    const raw = await this.db.get(PersistenceManager.recordKey(prefix, id));
+    return raw === undefined || raw === null ? undefined : (JSON.parse(raw) as T);
+  }
+
+  async deleteRecord(prefix: string, id: string): Promise<void> {
+    await this.ensureOpen();
+    await this.db.del(PersistenceManager.recordKey(prefix, id));
+  }
+
+  async listRecords<T>(prefix: string): Promise<T[]> {
+    await this.ensureOpen();
+    const out: T[] = [];
+    const lo = PersistenceManager.recordKey(prefix, '');
+    for await (const value of this.db.values({ gte: lo, lt: `${prefix};` })) {
+      out.push(JSON.parse(value) as T);
+    }
+    return out;
+  }
+}
+
+/** The keyed-record surface a GraphKMStore hands to its companions. */
+export interface RecordStore {
+  putRecord(prefix: string, id: string, value: unknown): Promise<void>;
+  getRecord<T>(prefix: string, id: string): Promise<T | undefined>;
+  deleteRecord(prefix: string, id: string): Promise<void>;
+  listRecords<T>(prefix: string): Promise<T[]>;
 }

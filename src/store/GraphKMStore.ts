@@ -65,6 +65,7 @@ import { EventEmitter } from 'node:events';
 import { mintEntityId } from '../ids/mint.js';
 import { parseEntityId } from '../ids/parse.js';
 import { PersistenceManager } from './persistence.js';
+import type { RecordStore } from './persistence.js';
 import { Exporter } from './exporter.js';
 import { type ExportLayout, TOMBSTONE_META_KEYS } from './layout.js';
 import {
@@ -246,6 +247,14 @@ export class GraphKMStore extends EventEmitter {
    */
   get ontology(): OntologyRegistry | undefined {
     return this.registry;
+  }
+
+  /**
+   * Keyed records stored in this store's LevelDB next to the graph
+   * (changesets use it). Each write is durable immediately.
+   */
+  get records(): RecordStore {
+    return this.persistence;
   }
 
   /**

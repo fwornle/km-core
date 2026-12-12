@@ -304,3 +304,14 @@ export type {
   LegacyInsightRow,
   LegacyIngestOptions,
 } from './adapters/legacy-ingest.js';
+
+// Changesets + curation policies (KM roadmap P1): every write as a
+// reviewable unit, applied / held / discarded by the KB's policy.
+export { CurationGate, evaluatePolicy, validatePolicy, CHANGESET_SOURCES, CHANGESET_KINDS } from './changesets/index.js';
+export type {
+  CurationGateOptions, ListFilter, PolicyContext, PolicyResult,
+  ChangeSet, ChangeSetInput, ChangeSetSource, ChangeSetKind, ChangeSetStatus,
+  ChangeSetEvidence, ChangeSetDecision, ChangeSetReview,
+  CurationAction, CurationRule, CurationPolicy,
+} from './changesets/index.js';
+export type { RecordStore } from './store/persistence.js';

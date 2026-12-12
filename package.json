@@ -33,6 +33,10 @@
       "types": "./dist/api/contracts.d.ts",
       "import": "./dist/api/contracts.js"
     },
+    "./changesets": {
+      "types": "./dist/changesets/index.d.ts",
+      "import": "./dist/changesets/index.js"
+    },
     "./dedup": {
       "types": "./dist/dedup/index.d.ts",
       "import": "./dist/dedup/index.js"
