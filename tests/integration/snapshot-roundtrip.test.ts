@@ -125,6 +125,32 @@ describe('SnapshotManager — git-tag-backed snapshot/restore (S-1, S-2, S-4)', 
     expect(tags).toContain(entry.id);
   });
 
+  test('unchanged exports: a tag on HEAD, no empty commit; other staged files are never committed', async () => {
+    const mgr = new SnapshotManager({ exportDir });
+    await store.putEntity(
+      { id: 'entity/01TEST2', name: 'Seed', entityType: 'Component', layer: 'evidence', description: '', metadata: {},
+        createdAt: '2026-06-03T12:00:00Z', updatedAt: '2026-06-03T12:00:00Z' } as Parameters<GraphKMStore['putEntity']>[0],
+      { provenance: PROV, skipOntologyCheck: true },
+    );
+    await store.exportJson();
+    // Someone else's work in progress, staged in the same repo.
+    fs.writeFileSync(path.join(tmpdir, 'notes.md'), 'wip\n');
+    execSync('git add notes.md', { cwd: tmpdir });
+
+    const first = await mgr.createSnapshot('weekly');
+    const committed = execSync('git show --name-only --format= HEAD', { cwd: tmpdir, encoding: 'utf-8' });
+    expect(committed).not.toContain('notes.md');
+    expect(execSync('git diff --cached --name-only', { cwd: tmpdir, encoding: 'utf-8' })).toContain('notes.md');
+
+    const commits = () => Number(execSync('git rev-list --count HEAD', { cwd: tmpdir, encoding: 'utf-8' }).trim());
+    const before = commits();
+    await new Promise((r) => setTimeout(r, 5));
+    const second = await mgr.createSnapshot('weekly');
+    expect(commits()).toBe(before);
+    expect(second.id).not.toBe(first.id);
+    expect(second.commit_sha).toBe(first.commit_sha);
+  });
+
   test('listSnapshots returns entries with id, label, timestamp, commit_sha, domains_present', async () => {
     const mgr = new SnapshotManager({ exportDir });
 
