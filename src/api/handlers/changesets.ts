@@ -10,8 +10,11 @@ import type { ChangeSetStatus, ChangeSetInput } from '../../changesets/types.js'
 import type { RouteDescriptor, KmCoreRouterOptions } from '../router.js';
 
 const STATUSES: ChangeSetStatus[] = [
-  'proposed', 'applied', 'held', 'accepted', 'rejected', 'discarded', 'failed',
+  'proposed', 'applied', 'held', 'accepted', 'rejected', 'discarded', 'failed', 'reverted',
 ];
+
+const revertOpts = (body: Record<string, unknown> | undefined) => ({ hold: body?.hold === true, force: body?.force === true });
+const noteOf = (body: Record<string, unknown> | undefined) => (typeof body?.note === 'string' ? body.note : undefined);
 
 function reviewer(req: { body?: Record<string, unknown>; headers?: Record<string, unknown> }): string {
   const fromBody = typeof req.body?.by === 'string' ? req.body.by.trim() : '';
@@ -85,16 +88,55 @@ export function changesetRoutes(opts: KmCoreRouterOptions = {}): RouteDescriptor
         return;
       }
       const by = reviewer(req);
+      // One id for the whole accept, so it can be evaluated and reverted as one.
+      const batch = `bulk-${new Date().toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`;
       const results = [];
       for (const id of ids) {
         try {
-          const cs = await gate.accept(id, by, req.body?.note);
+          const cs = await gate.accept(id, by, req.body?.note, ids.length > 1 ? batch : undefined);
           results.push({ id, status: cs.status, ...(cs.error ? { error: cs.error } : {}) });
         } catch (err) {
           results.push({ id, status: 'error', error: err instanceof Error ? err.message : String(err) });
         }
       }
-      res.json({ success: true, data: results });
+      res.json({ success: true, data: results, ...(ids.length > 1 ? { batch } : {}) });
+    },
+  });
+
+  // Undo (P4 evaluation gate): one changeset, a whole group (one workflow run)
+  // or a bulk-accept batch. `hold: true` puts them back in the review queue.
+  routes.push({
+    method: 'post',
+    path: '/changesets/revert-group',
+    handler: async (req, res) => {
+      const groupId = typeof req.body?.groupId === 'string' ? req.body.groupId : '';
+      const batch = typeof req.body?.batch === 'string' ? req.body.batch : '';
+      if (!groupId && !batch) {
+        res.status(400).json({ success: false, error: 'groupId or batch required' });
+        return;
+      }
+      const data = groupId
+        ? await gate.revertGroup(groupId, reviewer(req), noteOf(req.body), revertOpts(req.body))
+        : await gate.revertBatch(batch, reviewer(req), noteOf(req.body), revertOpts(req.body));
+      res.status(data.failed ? 409 : 200).json({ success: !data.failed, data, ...(data.failed ? { error: data.failed.error } : {}) });
+    },
+  });
+
+  routes.push({
+    method: 'post',
+    path: '/changesets/:id/revert',
+    handler: async (req, res) => {
+      const id = String(req.params.id);
+      if (!(await gate.get(id))) {
+        res.status(404).json({ success: false, error: `changeset ${id} not found` });
+        return;
+      }
+      try {
+        const cs = await gate.revert(id, reviewer(req), noteOf(req.body), revertOpts(req.body));
+        res.json({ success: true, data: cs });
+      } catch (err) {
+        res.status(409).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+      }
     },
   });
 

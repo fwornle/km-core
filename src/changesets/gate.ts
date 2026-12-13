@@ -14,6 +14,7 @@ import { uuidv7 } from 'uuidv7';
 import type { GraphKMStore } from '../store/GraphKMStore.js';
 import type { BatchOp } from '../store/types.js';
 import { evaluatePolicy, type PolicyContext } from './policy.js';
+import { captureAfter, captureBefore, conflicts, undoOps, withIds } from './undo.js';
 import {
   CHANGESET_KINDS,
   CHANGESET_SOURCES,
@@ -30,7 +31,22 @@ const PREFIX = 'changeset';
  * journal; `applied` is not (the entity carries `metadata.changeset`, which
  * travels in the JSON exports, so the audit trail survives without it).
  */
-const JOURNALED: ReadonlySet<ChangeSetStatus> = new Set(['held', 'accepted', 'rejected', 'discarded', 'failed']);
+const JOURNALED: ReadonlySet<ChangeSetStatus> = new Set(['held', 'accepted', 'rejected', 'discarded', 'failed', 'reverted']);
+
+export interface RevertResult {
+  reverted: string[];
+  /** The changeset it stopped at, and why. */
+  failed?: { id: string; error: string };
+  /** Members applied before undo existed: not revertible. */
+  skipped: string[];
+}
+
+export interface RevertOptions {
+  /** Back into the review queue (`held`) instead of `reverted` for good. */
+  hold?: boolean;
+  /** Revert even when a touched entity changed since (that later change is lost). */
+  force?: boolean;
+}
 
 export interface CurationGateOptions {
   policy: CurationPolicy;
@@ -137,9 +153,9 @@ export class CurationGate extends EventEmitter {
   }
 
   /** Accept a held changeset: its ops are applied now. */
-  async accept(id: string, by: string, note?: string): Promise<ChangeSet> {
+  async accept(id: string, by: string, note?: string, batch?: string): Promise<ChangeSet> {
     const cs = await this.requireHeld(id);
-    cs.review = { by, at: this.now().toISOString(), ...(note ? { note } : {}) };
+    cs.review = { by, at: this.now().toISOString(), ...(note ? { note } : {}), ...(batch ? { batch } : {}) };
     return this.apply(cs, 'accepted');
   }
 
@@ -151,6 +167,62 @@ export class CurationGate extends EventEmitter {
     await this.save(cs);
     this.emit('changeset:rejected', cs);
     return cs;
+  }
+
+  /**
+   * Undo an applied or accepted changeset: put back what its ops changed.
+   * Refuses when an entity it touched has changed since (unless `force`),
+   * and for changesets applied before undo was recorded.
+   */
+  async revert(id: string, by: string, note?: string, opts: RevertOptions = {}): Promise<ChangeSet> {
+    const cs = await this.get(id);
+    if (!cs) throw new Error(`changeset ${id} not found`);
+    if (cs.status !== 'applied' && cs.status !== 'accepted') throw new Error(`changeset ${id} is ${cs.status}, not applied`);
+    if (!cs.undo) throw new Error(`changeset ${id} has no undo record (applied before undo existed)`);
+    if (!opts.force) {
+      const changed = await conflicts(this.store, cs.undo);
+      if (changed.length) throw new Error(`changeset ${id}: ${changed.length} entit${changed.length === 1 ? 'y has' : 'ies have'} changed since it was applied (${changed.slice(0, 5).join(', ')}); revert the later change first, or force`);
+    }
+    await this.store.batch(undoOps(cs.undo));
+    const hold = opts.hold === true;
+    cs.reverts = [...(cs.reverts ?? []), { by, at: this.now().toISOString(), hold, ...(note ? { note } : {}) }];
+    cs.status = hold ? 'held' : 'reverted';
+    delete cs.undo;
+    delete cs.appliedAt;
+    await this.save(cs);
+    this.emit(`changeset:${cs.status}`, cs);
+    return cs;
+  }
+
+  /**
+   * Revert every applied/accepted changeset of a group, newest first (so each
+   * finds the state its own apply left). Stops at the first refusal; what was
+   * reverted up to then stays reverted and is reported.
+   */
+  async revertGroup(groupId: string, by: string, note?: string, opts: RevertOptions = {}): Promise<RevertResult> {
+    return this.revertAll(await this.list({ groupId, status: ['applied', 'accepted'] }), by, note, opts);
+  }
+
+  /** Revert one bulk accept (the `review.batch` accept-bulk stamped). */
+  async revertBatch(batch: string, by: string, note?: string, opts: RevertOptions = {}): Promise<RevertResult> {
+    const members = (await this.list({ status: 'accepted' })).filter((cs) => cs.review?.batch === batch);
+    return this.revertAll(members, by, note, opts);
+  }
+
+  private async revertAll(all: ChangeSet[], by: string, note: string | undefined, opts: RevertOptions): Promise<RevertResult> {
+    const members = all
+      .sort((a, b) => String(b.appliedAt ?? b.createdAt).localeCompare(String(a.appliedAt ?? a.createdAt)) || b.id.localeCompare(a.id));
+    const reverted: string[] = [];
+    const skipped = members.filter((cs) => !cs.undo).map((cs) => cs.id);
+    for (const cs of members.filter((m) => m.undo)) {
+      try {
+        await this.revert(cs.id, by, note, opts);
+        reverted.push(cs.id);
+      } catch (err) {
+        return { reverted, failed: { id: cs.id, error: err instanceof Error ? err.message : String(err) }, skipped };
+      }
+    }
+    return { reverted, skipped };
   }
 
   async get(id: string): Promise<ChangeSet | undefined> {
@@ -179,7 +251,7 @@ export class CurationGate extends EventEmitter {
   async counts(): Promise<Record<ChangeSetStatus, number> & { heldOldestAt: string | null }> {
     await this.restore();
     const out = {
-      proposed: 0, applied: 0, held: 0, accepted: 0, rejected: 0, discarded: 0, failed: 0,
+      proposed: 0, applied: 0, held: 0, accepted: 0, rejected: 0, discarded: 0, failed: 0, reverted: 0,
       heldOldestAt: null as string | null,
     };
     for (const cs of await this.store.records.listRecords<ChangeSet>(PREFIX)) {
@@ -214,7 +286,12 @@ export class CurationGate extends EventEmitter {
 
   private async apply(cs: ChangeSet, status: 'applied' | 'accepted'): Promise<ChangeSet> {
     try {
+      // Ids first, so the undo record (and a re-accept after a revert) names
+      // the same entities the store creates.
+      cs.ops = withIds(cs.ops);
+      const before = await captureBefore(this.store, cs.ops);
       await this.store.batch(stampOps(cs));
+      cs.undo = { ...before, after: await captureAfter(this.store, Object.keys(before.entities)) };
     } catch (err) {
       cs.status = 'failed';
       cs.error = err instanceof Error ? err.message : String(err);
@@ -250,9 +327,11 @@ export class CurationGate extends EventEmitter {
 
 /** How far along a changeset is; a journal copy only replaces an earlier state. */
 function rank(cs: ChangeSet): number {
-  if (cs.status === 'proposed') return 0;
-  if (cs.status === 'held') return 1;
-  return 2 + (cs.review ? 1 : 0);
+  // Each revert starts a new round (held again, maybe accepted again).
+  const round = (cs.reverts?.length ?? 0) * 10;
+  if (cs.status === 'proposed') return round;
+  if (cs.status === 'held') return round + 1;
+  return round + 2 + (cs.review ? 1 : 0);
 }
 
 /** Each written entity records the changeset it came from. */
