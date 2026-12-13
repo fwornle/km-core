@@ -75,6 +75,13 @@ describe('computeTrust', () => {
     expect(overdue.basis.freshness).toBe('overdue');
     // A due date still ahead changes nothing.
     expect(computeTrust(entity({ metadata: { reviewedAt: daysAgo(3), reviewDue: daysAgo(-90) } }), { now: NOW }).freshness).toBe(1);
+    // The creation stamp (lastConfirmedBy = createdBy) is not a confirmation.
+    const created = { provider: 'okm', model: 'm', runId: 'r', timestamp: daysAgo(1) };
+    const fresh = entity({ updatedAt: daysAgo(1), createdAt: daysAgo(1), metadata: { reviewedAt: daysAgo(15), provenance: { createdBy: created, lastConfirmedBy: created } } });
+    expect(computeTrust(fresh, { now: NOW }).freshness).toBe(0.9);
+    // A later write that confirms it does count.
+    const reconfirmed = entity({ metadata: { reviewedAt: daysAgo(15), provenance: { createdBy: created, lastConfirmedBy: { ...created, timestamp: daysAgo(0) } } } });
+    expect(computeTrust(reconfirmed, { now: NOW }).freshness).toBe(1);
     // Already below the cap: the age stands.
     expect(computeTrust(entity({ metadata: { reviewedAt: daysAgo(400), reviewDue: daysAgo(10) } }), { now: NOW }).freshness).toBe(0.3);
   });

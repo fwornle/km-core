@@ -172,8 +172,12 @@ function freshnessOf(e: Entity, meta: Record<string, unknown>, now: number): [nu
     return [r3(Math.max(FRESHNESS_FLOOR, 1 - (age ?? 0) - (emergent ?? 0))), 'churn'];
   }
   const prov = provenanceOf(e, meta);
+  // The first write stamps lastConfirmedBy = createdBy; only a later one is a
+  // confirmation (otherwise a reviewed document would date from its ingest).
+  const lastConfirmed = ms(obj(prov.lastConfirmedBy)?.timestamp);
   const confirmed = [
-    ms(obj(prov.lastConfirmedBy)?.timestamp), ms((e as unknown as Record<string, unknown>).lastConfirmedAt),
+    lastConfirmed !== null && lastConfirmed !== ms(obj(prov.createdBy)?.timestamp) ? lastConfirmed : null,
+    ms((e as unknown as Record<string, unknown>).lastConfirmedAt),
     ms(meta.lastConfirmedAt), ms(meta.reviewDate),
   ];
   // A reviewed document (a knowledge pack page) is as old as its last
