@@ -68,6 +68,13 @@ export interface HydrateReport {
   files: string[];
   /** Relations kept aside per file they came from (see merge.ts). */
   dangling: Map<string, Edge[]>;
+  /**
+   * What each merged file held, with its size:mtime taken BEFORE the read.
+   * The exporter needs it: the graph now contains that file, so writing over
+   * it is no longer overwriting someone else's change (and a change after
+   * the stat still shows as one).
+   */
+  read: Map<string, { text: string; stat: string | null }>;
 }
 
 export class PersistenceManager {
@@ -168,16 +175,20 @@ export class PersistenceManager {
     const files: string[] = [];
     const graphs: Array<SerializedGraph | null> = [base];
     const seen = new Set<string>();
+    const read = new Map<string, { text: string; stat: string | null }>();
     for (const f of this.layout.sources()) {
       const file = path.resolve(f);
       if (seen.has(file)) continue;
       seen.add(file);
       try {
-        const g = JSON.parse(await fs.promises.readFile(file, 'utf-8')) as SerializedGraph;
+        const st = await fs.promises.stat(file).then((s) => `${s.size}:${s.mtimeMs}`, () => null);
+        const text = await fs.promises.readFile(file, 'utf-8');
+        const g = JSON.parse(text) as SerializedGraph;
         if (!Array.isArray(g?.nodes)) continue;
         if (!Array.isArray(g.edges)) g.edges = [];
         files.push(file);
         graphs.push(g);
+        read.set(file, { text, stat: st });
       } catch {
         // File doesn't exist or is invalid — skip
       }
@@ -190,7 +201,7 @@ export class PersistenceManager {
       if (!byFile.has(file)) byFile.set(file, []);
       byFile.get(file)!.push(d.edge);
     }
-    this.lastReport = { stats, files, dangling: byFile };
+    this.lastReport = { stats, files, dangling: byFile, read };
     return base === null && files.length === 0 ? null : graph;
   }
 

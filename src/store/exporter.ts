@@ -275,6 +275,19 @@ export class Exporter {
 
   private externallyChanged: string[] = [];
 
+  /**
+   * The store merged these files (hydrate / reloadSources): their content is
+   * in the graph, so the next export may write over them. Without this an
+   * export after a reload still took the file for an unmerged external change
+   * and skipped it, leaving the old content on disk.
+   */
+  noteRead(read: ReadonlyMap<string, { text: string; stat: string | null }>): void {
+    for (const [file, r] of read) {
+      this.lastContent.set(file, r.text);
+      if (r.stat !== null) this.lastStat.set(file, r.stat);
+    }
+  }
+
   private async statKey(filePath: string): Promise<string | null> {
     try {
       const st = await fs.promises.stat(filePath);

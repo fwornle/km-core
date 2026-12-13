@@ -85,13 +85,13 @@ describe('GraphKMStore with a per-project layout', () => {
       canonicalOrder: true,
     };
   }
-  function store(machine: string, shared: string) {
+  function store(machine: string, shared: string, debounceMs = 0) {
     const local = path.join(tmp, machine, 'local');
     return new GraphKMStore({
       dbPath: path.join(tmp, machine, 'leveldb'),
       exportDir: local,
       layout: layout(shared, local),
-      debounceMs: 0,
+      debounceMs,
     });
   }
   async function put(s: GraphKMStore, name: string, project: string, id = mintEntityId()) {
@@ -121,6 +121,30 @@ describe('GraphKMStore with a per-project layout', () => {
     const b = store('b', shared);
     await b.open();
     expect(await names(b)).toEqual(['shared-insight']); // q stayed on machine a
+    await b.close();
+  });
+
+  test('an export right after reloadSources writes over the file it merged', async () => {
+    // No debounced writes at all: only the explicit exports below. Before
+    // the fix the exporter still took b's file for an unmerged external
+    // change and skipped it, so b never saw a's edit (CI-only flake of the
+    // test below, deterministic here).
+    const shared = path.join(tmp, 'shared');
+    const a = store('a', shared, 3_600_000);
+    await a.open();
+    const keep = await put(a, 'keep', 'p');
+    await a.exportJson();
+    const b = store('b', shared, 3_600_000);
+    await b.open();
+    await put(b, 'from-b', 'p');
+    await b.exportJson();
+    await new Promise((r) => setTimeout(r, 5));
+    await a.reloadSources();
+    await put(a, 'keep-edited-by-a', 'p', keep);
+    await a.exportJson();
+    const onDisk = JSON.parse(fs.readFileSync(path.join(shared, 'p.json'), 'utf8')).nodes.map((n: { attributes: { name: string } }) => n.attributes.name).sort();
+    expect(onDisk).toEqual(['from-b', 'keep-edited-by-a']);
+    await a.close();
     await b.close();
   });
 

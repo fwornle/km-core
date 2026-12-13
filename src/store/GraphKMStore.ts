@@ -275,6 +275,7 @@ export class GraphKMStore extends EventEmitter {
       this.setTombstones(pruneTombstones(tombstonesOf(hydrated), this.tombstoneTtlMs));
     }
     this.exporter.setDangling(this.persistence.lastReport?.dangling ?? new Map());
+    if (this.persistence.lastReport?.read) this.exporter.noteRead(this.persistence.lastReport.read);
     this.initialized = true;
   }
 
@@ -291,6 +292,7 @@ export class GraphKMStore extends EventEmitter {
     const before = new Set(this.graph.nodes());
     const merged = await this.persistence.readMerged(live);
     const report = this.persistence.lastReport!;
+    this.exporter.noteRead(report.read);
     let added = 0;
     for (const n of merged?.nodes ?? []) if (!before.has(n.key)) added++;
     const removed = before.size + added - (merged?.nodes.length ?? 0);
