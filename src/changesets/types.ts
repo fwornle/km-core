@@ -7,6 +7,7 @@
 
 import type { BatchOp } from '../store/types.js';
 import type { ProvenanceStamp } from '../types/entity.js';
+import type { ChangeSetUndo } from './undo.js';
 
 export const CHANGESET_SOURCES = [
   'observation',
@@ -39,6 +40,8 @@ export type ChangeSetKind = (typeof CHANGESET_KINDS)[number];
  *                 → rejected
  * proposed → discarded          (policy: discard)
  * proposed → failed             (apply threw; nothing was written)
+ * applied|accepted → reverted   (undone; P4's evaluation gate, or a person)
+ *                  → held       (undone and back in the review queue)
  */
 export type ChangeSetStatus =
   | 'proposed'
@@ -47,7 +50,8 @@ export type ChangeSetStatus =
   | 'accepted'
   | 'rejected'
   | 'discarded'
-  | 'failed';
+  | 'failed'
+  | 'reverted';
 
 /** One piece of evidence behind a proposal: a session line, a capture, a URL. */
 export interface ChangeSetEvidence {
@@ -70,6 +74,8 @@ export interface ChangeSetReview {
   by: string;
   at: string;
   note?: string;
+  /** The bulk accept this was part of (accept-bulk), for evaluating and reverting it as one. */
+  batch?: string;
 }
 
 export interface ChangeSet {
@@ -90,12 +96,21 @@ export interface ChangeSet {
   review?: ChangeSetReview;
   appliedAt?: string;
   error?: string;
+  /** What applying changed, for revert(); absent on changesets applied before undo existed. */
+  undo?: ChangeSetUndo;
+  /** Each time it was undone, newest last. */
+  reverts?: ChangeSetRevert[];
+}
+
+export interface ChangeSetRevert extends ChangeSetReview {
+  /** Back to `held` (true) or `reverted` for good. */
+  hold: boolean;
 }
 
 /** What a writer hands to `submit()`: everything but the bookkeeping. */
 export type ChangeSetInput = Omit<
   ChangeSet,
-  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error'
+  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'reverts'
 > & { id?: string };
 
 export type CurationAction = 'apply' | 'hold' | 'discard';

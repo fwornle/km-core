@@ -1,6 +1,8 @@
 // Changesets and curation policies: every write as a reviewable unit.
 export { CurationGate } from './gate.js';
-export type { CurationGateOptions, ListFilter } from './gate.js';
+export type { CurationGateOptions, ListFilter, RevertOptions, RevertResult } from './gate.js';
+export { fingerprint } from './undo.js';
+export type { ChangeSetUndo } from './undo.js';
 export { evaluatePolicy, validatePolicy } from './policy.js';
 export type { PolicyContext, PolicyResult } from './policy.js';
 export { CHANGESET_SOURCES, CHANGESET_KINDS } from './types.js';
@@ -13,6 +15,7 @@ export type {
   ChangeSetEvidence,
   ChangeSetDecision,
   ChangeSetReview,
+  ChangeSetRevert,
   CurationAction,
   CurationRule,
   CurationPolicy,
