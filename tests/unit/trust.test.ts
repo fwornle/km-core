@@ -63,6 +63,22 @@ describe('computeTrust', () => {
     expect(computeTrust(confirmed, { now: NOW }).freshness).toBe(1);
   });
 
+  test('freshness of reviewed documents (P6): counts from reviewedAt, capped once reviewDue passed', () => {
+    // Ingested yesterday, last reviewed 15 days ago: 15 days old, not 1.
+    const pack = entity({ updatedAt: daysAgo(1), createdAt: daysAgo(1), metadata: { reviewedAt: daysAgo(15) } });
+    const t = computeTrust(pack, { now: NOW });
+    expect(t.freshness).toBe(0.9);
+    expect(t.basis.freshness).toBe('review');
+    // Review promised by a date that has passed: at most 0.5.
+    const overdue = computeTrust(entity({ metadata: { reviewedAt: daysAgo(3), reviewDue: daysAgo(1) } }), { now: NOW });
+    expect(overdue.freshness).toBe(0.5);
+    expect(overdue.basis.freshness).toBe('overdue');
+    // A due date still ahead changes nothing.
+    expect(computeTrust(entity({ metadata: { reviewedAt: daysAgo(3), reviewDue: daysAgo(-90) } }), { now: NOW }).freshness).toBe(1);
+    // Already below the cap: the age stands.
+    expect(computeTrust(entity({ metadata: { reviewedAt: daysAgo(400), reviewDue: daysAgo(10) } }), { now: NOW }).freshness).toBe(0.3);
+  });
+
   test('verification: left out when nothing was checkable, counted when it was', () => {
     const none = computeTrust(entity({ metadata: { codeVerification: { verificationRatio: 0, totalClaims: 0 } } }), { now: NOW });
     expect(none.verification).toBeNull();

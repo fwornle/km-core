@@ -321,6 +321,6 @@ export type { RecordStore } from './store/persistence.js';
 // Trust (KM roadmap P5): one derived 0–1 score per entity, shared by every KB.
 export {
   computeTrust, storedTrust, trustChanged, pickCanonical, recomputeTrust,
-  TRUST_FLOOR, SOURCE_AUTHORITY, CHANGESET_AUTHORITY,
+  TRUST_FLOOR, SOURCE_AUTHORITY, CHANGESET_AUTHORITY, REVIEW_OVERDUE_FRESHNESS,
 } from './trust/index.js';
 export type { Trust, TrustSignals, TrustOptions, TrustStore, RecomputeOptions, RecomputeResult } from './trust/index.js';

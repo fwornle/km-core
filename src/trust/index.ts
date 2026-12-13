@@ -45,7 +45,9 @@ export interface Trust {
   feedback: number;
   basis: {
     authority: string;
-    freshness: 'churn' | 'age';
+    /** churn: consolidator decay; age: since the last write/confirmation;
+     *  review: since `reviewedAt`; overdue: `reviewDue` has passed. */
+    freshness: FreshnessBasis;
     verification: 'code' | 'okb' | null;
   };
   computedAt: string;
@@ -105,6 +107,9 @@ const DEFAULT_AUTHORITY = 0.6;
 const WEEK_MS = 7 * 86_400_000;
 const FRESHNESS_PER_WEEK = 0.05;
 const FRESHNESS_FLOOR = 0.3;
+/** Freshness ceiling once a document's `reviewDue` date has passed (P6). */
+export const REVIEW_OVERDUE_FRESHNESS = 0.5;
+export type FreshnessBasis = 'churn' | 'age' | 'review' | 'overdue';
 const WEIGHTS = { authority: 0.35, freshness: 0.25, verification: 0.25, confirmations: 0.15 };
 const SUPERSEDED_PENALTY = 0.25;
 
@@ -159,7 +164,7 @@ function authorityOf(e: Entity, meta: Record<string, unknown>): [string, number]
   return ['default', DEFAULT_AUTHORITY];
 }
 
-function freshnessOf(e: Entity, meta: Record<string, unknown>, now: number): [number, 'churn' | 'age'] {
+function freshnessOf(e: Entity, meta: Record<string, unknown>, now: number): [number, FreshnessBasis] {
   const decay = obj(meta.decayBreakdown);
   const age = num(decay?.ageDrag);
   const emergent = num(decay?.emergentDrag);
@@ -167,13 +172,28 @@ function freshnessOf(e: Entity, meta: Record<string, unknown>, now: number): [nu
     return [r3(Math.max(FRESHNESS_FLOOR, 1 - (age ?? 0) - (emergent ?? 0))), 'churn'];
   }
   const prov = provenanceOf(e, meta);
-  const stamps = [
-    ms(e.updatedAt), ms(e.createdAt), ms(obj(prov.lastConfirmedBy)?.timestamp),
-    ms((e as unknown as Record<string, unknown>).lastConfirmedAt), ms(meta.lastConfirmedAt), ms(meta.reviewDate),
-  ].filter((t): t is number => t !== null);
-  if (!stamps.length) return [1, 'age'];
-  const weeks = Math.floor(Math.max(0, now - Math.max(...stamps)) / WEEK_MS);
-  return [r3(Math.max(FRESHNESS_FLOOR, 1 - FRESHNESS_PER_WEEK * weeks)), 'age'];
+  const confirmed = [
+    ms(obj(prov.lastConfirmedBy)?.timestamp), ms((e as unknown as Record<string, unknown>).lastConfirmedAt),
+    ms(meta.lastConfirmedAt), ms(meta.reviewDate),
+  ];
+  // A reviewed document (a knowledge pack page) is as old as its last
+  // review, not as its ingest: re-ingesting it unchanged must not make it new.
+  const reviewed = ms(meta.reviewedAt);
+  const stamps = (reviewed !== null ? [reviewed, ...confirmed] : [ms(e.updatedAt), ms(e.createdAt), ...confirmed])
+    .filter((t): t is number => t !== null);
+  let basis: FreshnessBasis = reviewed !== null ? 'review' : 'age';
+  let f = 1;
+  if (stamps.length) {
+    const weeks = Math.floor(Math.max(0, now - Math.max(...stamps)) / WEEK_MS);
+    f = Math.max(FRESHNESS_FLOOR, 1 - FRESHNESS_PER_WEEK * weeks);
+  }
+  // Its owner promised a review by this date and it has passed.
+  const due = ms(meta.reviewDue);
+  if (due !== null && now > due && f > REVIEW_OVERDUE_FRESHNESS) {
+    f = REVIEW_OVERDUE_FRESHNESS;
+    basis = 'overdue';
+  }
+  return [r3(f), basis];
 }
 
 function verificationOf(meta: Record<string, unknown>): [number | null, 'code' | 'okb' | null] {
