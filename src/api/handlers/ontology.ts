@@ -58,6 +58,7 @@ import type { DisplayHint } from '../../ontology/display-overlay.js';
 // a self-referential dependency cycle during build). Plan 60-04 ships the
 // closed-set vocabulary; we read both the tuple and the lookup map.
 import { HIERARCHY_ROOTS, HIERARCHY_ROOT_CLASS } from '../../types/hierarchy-roots.js';
+import { isUpperCategory } from '../../ontology/categories.js';
 // Surface witness — touched here so strict tree-shakers cannot eliminate the
 // import if only HIERARCHY_ROOT_CLASS is referenced by runtime code below.
 void HIERARCHY_ROOTS;
@@ -200,6 +201,7 @@ export function ontologyRoutes(
           level?: number;
           parent?: string;
           display?: DisplayHint;
+          category?: string;
         } = { name };
         // ResolvedClass carries `defaultLayer` (evidence/pattern) — not a
         // numeric level. Phase 45 viewer reads `level` (number) for the L0-L3
@@ -224,6 +226,8 @@ export function ontologyRoutes(
         }
         const hint = overlay[name];
         if (hint) entry.display = hint;
+        const category = (registry as { categoryOf?(n: string): string | undefined } | undefined)?.categoryOf?.(name);
+        if (category) entry.category = category;
         return entry;
       });
 
@@ -248,13 +252,14 @@ export function ontologyRoutes(
         const synthesized: Array<{
           name: string;
           level: number;
+          category?: string;
         }> = [];
         for (const root of HIERARCHY_ROOTS) {
           const lockedClass = HIERARCHY_ROOT_CLASS[root];
           if (seenLockedClasses.has(lockedClass)) continue;
           seenLockedClasses.add(lockedClass);
           if (presentNames.has(lockedClass)) continue;
-          synthesized.push({ name: lockedClass, level: 0 });
+          synthesized.push({ name: lockedClass, level: 0, ...(isUpperCategory(lockedClass) ? { category: lockedClass } : {}) });
         }
         // Prepend so L0 anchors appear at the top of the array — the viewer's
         // group construction also re-sorts but prepending is the friendlier

@@ -88,6 +88,8 @@ export { registryBackedValidator } from './validation/ontology.js';
 export { OntologyRegistry } from './ontology/registry.js';
 export type { OntologyRegistryOptions } from './ontology/registry.js';
 export { loadOntologyFile } from './ontology/loader.js';
+export { UPPER_CATEGORIES, isUpperCategory } from './ontology/categories.js';
+export type { UpperCategory } from './ontology/categories.js';
 // Phase 41 helper — bundled ontology dir for default-class resolution
 // in resolveEntities. See ontology/defaultDir.ts for the rationale.
 export { defaultOntologyDir } from './ontology/defaultDir.js';
@@ -307,12 +309,12 @@ export type {
 
 // Changesets + curation policies (KM roadmap P1): every write as a
 // reviewable unit, applied / held / discarded by the KB's policy.
-export { CurationGate, evaluatePolicy, validatePolicy, gatedStore, CHANGESET_SOURCES, CHANGESET_KINDS } from './changesets/index.js';
+export { CurationGate, evaluatePolicy, validatePolicy, gatedStore, CHANGESET_SOURCES, CHANGESET_KINDS, applyOntologyOps, revertOntologyOps, checkOntologyOp } from './changesets/index.js';
 export type {
   CurationGateOptions, ListFilter, PolicyContext, PolicyResult, GatedStore, ChangeContext,
   ChangeSet, ChangeSetInput, ChangeSetSource, ChangeSetKind, ChangeSetStatus,
   ChangeSetEvidence, ChangeSetDecision, ChangeSetReview,
-  CurationAction, CurationRule, CurationPolicy,
+  CurationAction, CurationRule, CurationPolicy, OntologyOp, OntologyUndoEntry,
 } from './changesets/index.js';
 export type { RecordStore } from './store/persistence.js';
 

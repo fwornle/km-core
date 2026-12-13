@@ -16,6 +16,7 @@ import type { GraphKMStore } from '../store/GraphKMStore.js';
 import type { BatchOp } from '../store/types.js';
 import type { Entity, Relation } from '../types/entity.js';
 import type { EntityId } from '../ids/branded.js';
+import type { OntologyUndoEntry } from './ontology-edit.js';
 
 export interface ChangeSetUndo {
   /** Entities as they were before the apply (`null` = did not exist). */
@@ -24,6 +25,8 @@ export interface ChangeSetUndo {
   relations: Record<string, Relation | null>;
   /** Fingerprints of the touched entities right after the apply (`null` = absent). */
   after: Record<string, string | null>;
+  /** Ontology classes the apply changed (kind `ontology`). */
+  ontology?: OntologyUndoEntry[];
 }
 
 const relKey = (r: { from: unknown; type: string; to: unknown }) => `${String(r.from)}|${r.type}|${String(r.to)}`;

@@ -8,6 +8,7 @@
     "LearningArtifact": {
       "defaultLayer": "evidence",
       "description": "Abstract upper class for online-learning artifacts (Observation/Digest/Insight tiers).",
+      "category": "Knowledge",
       "relationships": {},
       "properties": {
         "id": { "type": "string", "required": true },

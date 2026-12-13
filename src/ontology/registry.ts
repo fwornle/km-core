@@ -30,6 +30,7 @@ import { join } from 'node:path';
 import { readdirSync } from 'node:fs';
 import { loadOntologyFile } from './loader.js';
 import type { OntologyFile, ResolvedClass } from '../types/ontology.js';
+import { isUpperCategory, type UpperCategory } from './categories.js';
 
 export interface OntologyRegistryOptions {
   /** Directory containing upper.json + lower ontology JSON files (D-28). */
@@ -160,6 +161,11 @@ export class OntologyRegistry {
   ): void {
     for (const [name, classDef] of Object.entries(file.classes)) {
       let merged: typeof classDef = { ...classDef };
+      if (classDef.category !== undefined && !isUpperCategory(classDef.category)) {
+        process.stderr.write(
+          `[km-core/ontology-registry] class '${name}' (${source}) names unknown category '${String(classDef.category)}'\n`,
+        );
+      }
 
       if (classDef.extends) {
         const parent = target.get(classDef.extends);
@@ -240,6 +246,27 @@ export class OntologyRegistry {
       cur = parent;
     }
     return chain;
+  }
+
+  /**
+   * The shared upper category of a class (P6): its own `category`, else the
+   * nearest ancestor's, else the name of the root it descends from when that
+   * root is a category (OKM's hierarchy). Undefined for an unknown class or
+   * one no category covers.
+   */
+  categoryOf(className: string): UpperCategory | undefined {
+    const seen = new Set<string>();
+    let cur = this.classes.get(className);
+    let name = className;
+    while (cur && !seen.has(name)) {
+      seen.add(name);
+      if (isUpperCategory(cur.category)) return cur.category;
+      if (isUpperCategory(name)) return name;
+      if (!cur.extends) break;
+      name = cur.extends;
+      cur = this.classes.get(name);
+    }
+    return undefined;
   }
 
   /**
