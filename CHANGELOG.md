@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-13
+
+The first published release (the v0.2.0 tag has no release: its publish run
+failed on the close() race fixed here). Same content as 0.2.0 plus:
+
+### Fixed
+
+- `close()` waits for a debounced export already in flight.
+- An export right after `reloadSources()` writes over the file it merged.
+- Overlapping `exportJson` calls are queued; an explicit export drops a
+  pending debounced one.
+
 ## [0.2.0] - 2026-12-13 — changesets, trust, shared ontology
 
 First release consumed by version (GitHub release tarball) instead of a
