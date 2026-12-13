@@ -50,7 +50,10 @@ function resolveRepoOntologyDir(): string {
   );
 }
 
-const ONTOLOGY_DIR = resolveRepoOntologyDir();
+// These suites check the coding repo's ontology data; a standalone km-core
+// checkout (CI) has none, so they skip there instead of failing.
+const CODING_ONTOLOGY = (() => { try { return resolveRepoOntologyDir(); } catch { return null; } })();
+const ONTOLOGY_DIR = CODING_ONTOLOGY ?? '';
 
 interface ClassDef {
   level?: number;
@@ -84,7 +87,7 @@ const L2_CLASS_NAMES = [
   'EtmDaemon',
 ] as const;
 
-describe('Phase 60.07 Task 1 — L1 + L2 level/parent data shape', () => {
+describe.skipIf(!CODING_ONTOLOGY)('Phase 60.07 Task 1 — L1 + L2 level/parent data shape', () => {
   describe('coding-ontology.json L1 carriers', () => {
     test('Test 1: Component carries top-level level: 1', () => {
       const ont = readOntology('coding-ontology.json');
@@ -128,10 +131,11 @@ describe('Phase 60.07 Task 1 — L1 + L2 level/parent data shape', () => {
     test('Test 4: every L2 class carries level: 2 AND parent === extends', () => {
       const ont = readOntology('coding.lower.json');
       const names = Object.keys(ont.classes);
-      // Exactly the 10 L2 classes Phase 57 ships.
-      expect(names.sort()).toEqual([...L2_CLASS_NAMES].sort());
+      // The 10 L2 classes Phase 57 shipped are still there; L2 classes added
+      // since (wave-analysis grew the hierarchy) must keep the same shape.
+      for (const name of L2_CLASS_NAMES) expect(names, `${name} must exist`).toContain(name);
 
-      for (const name of L2_CLASS_NAMES) {
+      for (const name of names) {
         const cls = ont.classes[name];
         expect(cls, `${name} must exist in coding.lower.json`).toBeDefined();
         expect(cls.level, `${name}.level must equal 2`).toBe(2);

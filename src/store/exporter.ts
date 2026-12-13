@@ -40,10 +40,12 @@
 // Plan 04 pass a constructor-vetted path. Atomic temp+rename means a
 // half-written file is never visible to readers.
 //
-// Threat-model mitigation (T-37-03-03): the `writing` re-entry guard
-// (37-PATTERNS §"Re-entry guard") returns early on overlapping calls,
-// preventing torn double-writes if the debounce window is shorter than
-// the disk-flush time.
+// Threat-model mitigation (T-37-03-03): overlapping calls never write at
+// the same time. They used to return early (a re-entry guard), which made an
+// explicit `exportJson()` resolve while a debounced write of an OLDER
+// snapshot was still in flight: the caller saw "exported" and a reader saw
+// the old file. Calls are now queued, each written in turn, so the last
+// call's snapshot is the one on disk when it resolves.
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -83,7 +85,8 @@ export class Exporter {
   private debounceMs: number;
   private exportTimer: NodeJS.Timeout | null = null;
   private pendingSnapshot: SerializedGraph | null = null;
-  private writing = false;
+  /** The write queue: each exportJson waits for the one before it. */
+  private queue: Promise<void> = Promise.resolve();
   /** Last content written (or found) per file — an unchanged file is not
    *  rewritten, so a shared learning checkout only changes when the data does. */
   private lastContent = new Map<string, string>();
@@ -176,10 +179,26 @@ export class Exporter {
    * Re-entry guard: a concurrent call returns early without throwing.
    * Returns `void` either way.
    */
-  async exportJson(data: SerializedGraph): Promise<void> {
-    if (this.writing) return;
-    this.writing = true;
-    try {
+  exportJson(data: SerializedGraph): Promise<void> {
+    const run = this.queue.then(() => this.write(data));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * An explicit export of the CURRENT graph supersedes a debounced one still
+   * waiting for its timer (its snapshot is older): drop that one.
+   */
+  cancelPending(): void {
+    if (this.exportTimer !== null) {
+      clearTimeout(this.exportTimer);
+      this.exportTimer = null;
+    }
+    this.pendingSnapshot = null;
+  }
+
+  private async write(data: SerializedGraph): Promise<void> {
+    {
       const L = this.layout;
       const files = new Map<string, { nodes: Node[]; edges: Edge[]; stones: Tombstones }>();
       const slot = (file: string) => {
@@ -251,8 +270,6 @@ export class Exporter {
       const changed = this.externallyChanged;
       this.externallyChanged = [];
       if (changed.length && this.onExternalChange) this.onExternalChange(changed);
-    } finally {
-      this.writing = false;
     }
   }
 

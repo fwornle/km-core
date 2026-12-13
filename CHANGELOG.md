@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.2.0] - 2026-12-13 — changesets, trust, shared ontology
+
+First release consumed by version (GitHub release tarball) instead of a
+vendored copy. Additive: every 0.1.0 call keeps working.
+
+### Added
+
+- **Changesets and curation** (`CurationGate`, `gatedStore`, policies,
+  `/api/v1/changesets`): every write as a reviewable unit, applied / held /
+  discarded by the KB's policy; a journal survives a LevelDB rebuild.
+- **Undo** of applied changesets (`revert`, `revertGroup`, `revertBatch`),
+  refused while a touched entity changed since.
+- **Trust** (`computeTrust`, `recomputeTrust`, `pickCanonical`,
+  `TRUST_FLOOR`): one derived 0–1 score per entity from authority,
+  freshness, verification, confirmations and feedback; written past the gate,
+  only when it moved. Freshness counts from `metadata.reviewedAt` when a
+  document has one and is capped once `metadata.reviewDue` has passed.
+- **Shared upper ontology** (`UPPER_CATEGORIES`,
+  `OntologyRegistry.categoryOf`): seven categories every class of every KB
+  maps to; `/ontology/classes?withDisplay=true` carries `category`.
+- **Ontology changesets**: kind `ontology` with `ontologyOps`
+  (putClass / deleteClass), applied to the gate's ontology directory with
+  registry reload and undo.
+- Union-merge hydrate across per-project exports, tombstones, `entityFilter`.
+
+### Fixed
+
+- `SnapshotManager.createSnapshot` commits only the export directory and only
+  when it changed (no empty commits, nothing else from the index).
+- Reads no longer rewrite the graph on close.
+
 ## [0.1.0] - 2026-05-31 — Phase 43 pre-req verification (no schema change)
 
 Pre-req verification for **Phase 43 (OKM Cross-Repo Migration C, INT-03)**. No

@@ -70,7 +70,8 @@ async function cleanup(ctx: Ctx): Promise<void> {
   } catch {
     // store may already be closed
   }
-  fs.rmSync(ctx.tmpdir, { recursive: true, force: true });
+  // A debounced export can still be renaming into the dir: retry.
+  fs.rmSync(ctx.tmpdir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 }
 
 const LEGACY_PROVENANCE: ProvenanceStamp = {

@@ -1469,6 +1469,7 @@ export class GraphKMStore extends EventEmitter {
    * debounce window and assert byte-equal output immediately.
    */
   async exportJson(): Promise<void> {
+    this.exporter.cancelPending();
     await this.exporter.exportJson(this.graph.export() as SerializedGraph);
   }
 
