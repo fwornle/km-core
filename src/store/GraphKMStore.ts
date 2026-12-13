@@ -740,6 +740,22 @@ export class GraphKMStore extends EventEmitter {
   }
 
   /**
+   * Every entity, active only by default (same D-34 rule as
+   * `findByOntologyClass`). KM roadmap P5: the trust recompute walks all.
+   */
+  async allEntities(opts?: { includeSuperseded?: boolean }): Promise<Entity[]> {
+    const includeSuperseded = opts?.includeSuperseded === true;
+    const nowMs = Date.now();
+    const out: Entity[] = [];
+    for (const nodeId of this.graph.nodes()) {
+      const entity = this.graph.getNodeAttributes(nodeId) as Entity;
+      if (!includeSuperseded && !this.isActive(entity, nowMs)) continue;
+      out.push(entity);
+    }
+    return out;
+  }
+
+  /**
    * Phase 44 Plan 14 (T-44-14-01) — efficient COUNT helper for dashboard
    * top-line counters at :3032. Iterates the ontology-class filter (same
    * OR-gate as `findByOntologyClass`: entityType === cls || ontologyClass

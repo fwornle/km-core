@@ -13,6 +13,8 @@ import * as path from 'node:path';
 import { uuidv7 } from 'uuidv7';
 import type { GraphKMStore } from '../store/GraphKMStore.js';
 import type { BatchOp } from '../store/types.js';
+import type { EntityId } from '../ids/branded.js';
+import { recomputeTrust, type TrustSignals } from '../trust/index.js';
 import { evaluatePolicy, type PolicyContext } from './policy.js';
 import { captureAfter, captureBefore, conflicts, undoOps, withIds } from './undo.js';
 import {
@@ -61,6 +63,12 @@ export interface CurationGateOptions {
   similarity?: PolicyContext['similarity'];
   /** Clock, for tests. */
   now?: () => Date;
+  /**
+   * Trust on write (P5): after an apply, recompute `metadata.trust` of the
+   * entities it put or changed. `false` turns it off; `signalsFor` supplies
+   * feedback the gate cannot see (kb_feedback).
+   */
+  trust?: false | { signalsFor?: (id: string) => TrustSignals | undefined };
 }
 
 export interface ListFilter {
@@ -75,6 +83,7 @@ export class CurationGate extends EventEmitter {
   private readonly similarity?: PolicyContext['similarity'];
   private readonly now: () => Date;
   private readonly journalDir?: string;
+  private readonly trust: CurationGateOptions['trust'];
   private restored: Promise<void> | null = null;
 
   constructor(
@@ -86,6 +95,7 @@ export class CurationGate extends EventEmitter {
     this.similarity = opts.similarity;
     this.now = opts.now ?? (() => new Date());
     this.journalDir = opts.journalDir;
+    this.trust = opts.trust;
   }
 
   /**
@@ -291,6 +301,17 @@ export class CurationGate extends EventEmitter {
       cs.ops = withIds(cs.ops);
       const before = await captureBefore(this.store, cs.ops);
       await this.store.batch(stampOps(cs));
+      if (this.trust !== false) {
+        const ids = Object.keys(before.entities);
+        const live = (await Promise.all(ids.map((id) => this.store.getEntity(id as EntityId)))).filter(Boolean);
+        if (live.length) {
+          await recomputeTrust(this.store, {
+            ids: live.map((e) => String(e!.id)),
+            now: this.now(),
+            signalsFor: this.trust?.signalsFor,
+          });
+        }
+      }
       cs.undo = { ...before, after: await captureAfter(this.store, Object.keys(before.entities)) };
     } catch (err) {
       cs.status = 'failed';

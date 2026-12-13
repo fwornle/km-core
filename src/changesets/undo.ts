@@ -30,7 +30,9 @@ const relKey = (r: { from: unknown; type: string; to: unknown }) => `${String(r.
 
 /** Bookkeeping a write or a restore stamps by itself; not part of what changed. */
 const VOLATILE = new Set(['updatedAt', 'lastConfirmedBy', 'confirmationCount', 'lastConfirmedAt']);
-const VOLATILE_META = new Set(['changeset', 'provenance']);
+// `trust` and `decayBreakdown` are derived (recomputed nightly, written past
+// the gate): a recompute must not make an applied changeset unrevertable.
+const VOLATILE_META = new Set(['changeset', 'provenance', 'trust', 'decayBreakdown']);
 
 function stable(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stable).join(',')}]`;
