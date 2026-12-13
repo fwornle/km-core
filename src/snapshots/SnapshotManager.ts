@@ -170,14 +170,17 @@ export class SnapshotManager {
     const tagName = `snapshot/${label}-${ts}`;
     const commitMsg = `chore(snapshot): ${label}`;
 
-    // Stage the entire exports dir (S-1 whole-dir atomic).
-    this.execGit(`add -A -- ${JSON.stringify(env.exportsRel + '/')}`, env);
-    // `--allow-empty` so two back-to-back snapshots with no changes still
-    // produce a distinct commit (each snapshot ID must be unique).
-    this.execGit(
-      `commit -m ${JSON.stringify(commitMsg)} --allow-empty`,
-      env,
-    );
+    // Stage the entire exports dir (S-1 whole-dir atomic) and commit it when
+    // it changed — only that dir, never whatever else sits in the index.
+    // Unchanged exports get no (empty) commit: the tag alone marks HEAD, and
+    // the timestamp in its name keeps it unique. A scheduled weekly snapshot
+    // would otherwise add an empty commit to the history every week.
+    const pathspec = JSON.stringify(env.exportsRel + '/');
+    this.execGit(`add -A -- ${pathspec}`, env);
+    const changed = this.execGit(`diff --cached --name-only -- ${pathspec}`, env).trim() !== '';
+    if (changed) {
+      this.execGit(`commit -m ${JSON.stringify(commitMsg)} -- ${pathspec}`, env);
+    }
     this.execGit(`tag ${JSON.stringify(tagName)}`, env);
 
     const commitSha = this.execGit('rev-parse HEAD', env);
@@ -188,7 +191,7 @@ export class SnapshotManager {
       label,
       timestamp: ts,
       commit_sha: commitSha,
-      message: commitMsg,
+      message: changed ? commitMsg : this.execGit('log -1 --format=%s', env).trim(),
       domains_present: domains,
     };
   }
