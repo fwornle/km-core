@@ -2,6 +2,8 @@
 export { CurationGate } from './gate.js';
 export type { CurationGateOptions, ListFilter, RevertOptions, RevertResult } from './gate.js';
 export { fingerprint } from './undo.js';
+export { applyOntologyOps, revertOntologyOps, ontologyConflicts, checkOntologyOp } from './ontology-edit.js';
+export type { OntologyOp, OntologyUndoEntry } from './ontology-edit.js';
 export type { ChangeSetUndo } from './undo.js';
 export { evaluatePolicy, validatePolicy } from './policy.js';
 export type { PolicyContext, PolicyResult } from './policy.js';

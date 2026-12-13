@@ -37,6 +37,12 @@ export interface OntologyClass {
   relationships: Record<string, string[]>;
   properties?: Record<string, OntologyProperty>;
   defaultLayer?: Layer;
+  /**
+   * Shared upper category (src/ontology/categories.ts). Inherited along
+   * `extends` without merging anything else; a class named like a category
+   * is that category.
+   */
+  category?: string;
 }
 
 export interface OntologyFile {

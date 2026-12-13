@@ -8,6 +8,7 @@
 import type { BatchOp } from '../store/types.js';
 import type { ProvenanceStamp } from '../types/entity.js';
 import type { ChangeSetUndo } from './undo.js';
+import type { OntologyOp } from './ontology-edit.js';
 
 export const CHANGESET_SOURCES = [
   'observation',
@@ -83,6 +84,8 @@ export interface ChangeSet {
   source: ChangeSetSource;
   kind: ChangeSetKind;
   ops: BatchOp[];
+  /** Class edits (kind `ontology` only); applied to the gate's ontology directory. */
+  ontologyOps?: OntologyOp[];
   provenance: ProvenanceStamp;
   rationale: string;
   evidence: ChangeSetEvidence[];

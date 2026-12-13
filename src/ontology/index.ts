@@ -12,6 +12,8 @@
 export { OntologyRegistry } from './registry.js';
 export type { OntologyRegistryOptions } from './registry.js';
 export { loadOntologyFile } from './loader.js';
+export { UPPER_CATEGORIES, isUpperCategory } from './categories.js';
+export type { UpperCategory } from './categories.js';
 export type {
   OntologyFile,
   OntologyClass,

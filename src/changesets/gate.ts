@@ -16,7 +16,9 @@ import type { BatchOp } from '../store/types.js';
 import type { EntityId } from '../ids/branded.js';
 import { recomputeTrust, type TrustSignals } from '../trust/index.js';
 import { evaluatePolicy, type PolicyContext } from './policy.js';
+import type { ChangeSetUndo } from './undo.js';
 import { captureAfter, captureBefore, conflicts, undoOps, withIds } from './undo.js';
+import { applyOntologyOps, checkOntologyOp, ontologyConflicts, revertOntologyOps } from './ontology-edit.js';
 import {
   CHANGESET_KINDS,
   CHANGESET_SOURCES,
@@ -69,6 +71,11 @@ export interface CurationGateOptions {
    * feedback the gate cannot see (kb_feedback).
    */
   trust?: false | { signalsFor?: (id: string) => TrustSignals | undefined };
+  /**
+   * Where `ontology` changesets apply (P6): the KB's ontology directory, and
+   * how to make the live registry see the edit. Without it, applying one fails.
+   */
+  ontology?: { dir: string; reload?: () => Promise<void> | void };
 }
 
 export interface ListFilter {
@@ -84,6 +91,7 @@ export class CurationGate extends EventEmitter {
   private readonly now: () => Date;
   private readonly journalDir?: string;
   private readonly trust: CurationGateOptions['trust'];
+  private readonly ontology: CurationGateOptions['ontology'];
   private restored: Promise<void> | null = null;
 
   constructor(
@@ -96,6 +104,7 @@ export class CurationGate extends EventEmitter {
     this.now = opts.now ?? (() => new Date());
     this.journalDir = opts.journalDir;
     this.trust = opts.trust;
+    this.ontology = opts.ontology;
   }
 
   /**
@@ -189,11 +198,20 @@ export class CurationGate extends EventEmitter {
     if (!cs) throw new Error(`changeset ${id} not found`);
     if (cs.status !== 'applied' && cs.status !== 'accepted') throw new Error(`changeset ${id} is ${cs.status}, not applied`);
     if (!cs.undo) throw new Error(`changeset ${id} has no undo record (applied before undo existed)`);
+    if (cs.undo.ontology?.length && !this.ontology) throw new Error(`changeset ${id} edited the ontology, but this gate has no ontology directory`);
     if (!opts.force) {
-      const changed = await conflicts(this.store, cs.undo);
-      if (changed.length) throw new Error(`changeset ${id}: ${changed.length} entit${changed.length === 1 ? 'y has' : 'ies have'} changed since it was applied (${changed.slice(0, 5).join(', ')}); revert the later change first, or force`);
+      const changed = [
+        ...await conflicts(this.store, cs.undo),
+        ...(cs.undo.ontology?.length ? ontologyConflicts(this.ontology!.dir, cs.undo.ontology) : []),
+      ];
+      if (changed.length) throw new Error(`changeset ${id}: ${changed.length} ${changed.length === 1 ? 'item has' : 'items have'} changed since it was applied (${changed.slice(0, 5).join(', ')}); revert the later change first, or force`);
     }
-    await this.store.batch(undoOps(cs.undo));
+    const back = undoOps(cs.undo);
+    if (back.length) await this.store.batch(back);
+    if (cs.undo.ontology?.length) {
+      revertOntologyOps(this.ontology!.dir, cs.undo.ontology);
+      await this.ontology!.reload?.();
+    }
     const hold = opts.hold === true;
     cs.reverts = [...(cs.reverts ?? []), { by, at: this.now().toISOString(), hold, ...(note ? { note } : {}) }];
     cs.status = hold ? 'held' : 'reverted';
@@ -300,7 +318,13 @@ export class CurationGate extends EventEmitter {
       // the same entities the store creates.
       cs.ops = withIds(cs.ops);
       const before = await captureBefore(this.store, cs.ops);
-      await this.store.batch(stampOps(cs));
+      let ontology: ChangeSetUndo['ontology'];
+      if (cs.ontologyOps?.length) {
+        if (!this.ontology) throw new Error('this gate has no ontology directory; ontology changesets cannot be applied here');
+        ontology = applyOntologyOps(this.ontology.dir, cs.ontologyOps);
+        await this.ontology.reload?.();
+      }
+      if (cs.ops.length) await this.store.batch(stampOps(cs));
       if (this.trust !== false) {
         const ids = Object.keys(before.entities);
         const live = (await Promise.all(ids.map((id) => this.store.getEntity(id as EntityId)))).filter(Boolean);
@@ -312,7 +336,7 @@ export class CurationGate extends EventEmitter {
           });
         }
       }
-      cs.undo = { ...before, after: await captureAfter(this.store, Object.keys(before.entities)) };
+      cs.undo = { ...before, after: await captureAfter(this.store, Object.keys(before.entities)), ...(ontology ? { ontology } : {}) };
     } catch (err) {
       cs.status = 'failed';
       cs.error = err instanceof Error ? err.message : String(err);
@@ -367,7 +391,12 @@ function stampOps(cs: ChangeSet): BatchOp[] {
 function checkInput(input: ChangeSetInput): void {
   if (!CHANGESET_SOURCES.includes(input.source)) throw new Error(`unknown changeset source: ${String(input.source)}`);
   if (!CHANGESET_KINDS.includes(input.kind)) throw new Error(`unknown changeset kind: ${String(input.kind)}`);
-  if (!Array.isArray(input.ops) || input.ops.length === 0) throw new Error('changeset has no ops');
+  if (!Array.isArray(input.ops)) throw new Error('changeset has no ops');
+  const onto = input.ontologyOps ?? [];
+  if (!Array.isArray(onto)) throw new Error('ontologyOps must be a list');
+  if (onto.length && input.kind !== 'ontology') throw new Error('ontologyOps belong to kind ontology');
+  onto.forEach(checkOntologyOp);
+  if (input.ops.length === 0 && onto.length === 0) throw new Error('changeset has no ops');
   const p = input.provenance;
   if (!p || !p.provider || !p.model || !p.runId || !p.timestamp) {
     throw new Error('changeset needs provenance { provider, model, runId, timestamp }');
