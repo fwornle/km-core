@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.2] - 2026-12-13
+
+### Fixed
+
+- **Writes that follow up on a held entity no longer go wrong.** A held
+  entity is invisible until accepted, so `CurationGate.submit` now folds two
+  kinds of submission into the held changeset (returned, status `held`)
+  instead of storing them on their own:
+  - one naming an entity only a held changeset adds (a relation to it, an
+    attribute merge). Applied at once it failed ("names a node that does not
+    exist") and was never retried, so the entity arrived edgeless on accept;
+  - a held proposal of an entity a held changeset of the same source already
+    proposes (same type and name, case and spacing aside). An upsert cannot
+    see the held copy, so every run stacked another; now the newest content
+    replaces the held one and its id is recorded in `aliases`, so later
+    writes naming that id are renamed to the kept one.
+  Folded submissions are listed in the new `joined` field. A write whose
+  missing endpoint no held changeset supplies fails as before.
+
 ## [0.2.1] - 2026-12-13
 
 The first published release (the v0.2.0 tag has no release: its publish run

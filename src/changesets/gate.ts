@@ -24,6 +24,7 @@ import {
   CHANGESET_SOURCES,
   type ChangeSet,
   type ChangeSetInput,
+  type ChangeSetJoin,
   type ChangeSetStatus,
   type CurationPolicy,
 } from './types.js';
@@ -145,30 +146,146 @@ export class CurationGate extends EventEmitter {
     this.policy = policy;
   }
 
-  /** Submit a changeset; returns it with its decision and final status. */
+  /**
+   * Submit a changeset; returns it with its decision and final status.
+   *
+   * A held entity is invisible until someone accepts it, so writers that
+   * follow up on it would go wrong. Two cases are folded into the held
+   * changeset instead, and that changeset (status `held`) is returned:
+   *   - the submission names an entity only a held changeset adds (a relation
+   *     to it, an attribute merge): applied now it would fail and never be
+   *     retried, leaving the entity edgeless once accepted;
+   *   - the submission is held and proposes an entity a held changeset of the
+   *     same source already proposes (same type and name): an upsert cannot
+   *     see the held copy, so without this every run stacks another one.
+   */
   async submit(input: ChangeSetInput): Promise<ChangeSet> {
     checkInput(input);
     await this.restore();
+    const id = input.id ?? uuidv7();
+    if (await this.store.records.getRecord<ChangeSet>(PREFIX, id)) {
+      throw new Error(`changeset ${id} already exists`);
+    }
+    const parent = await this.heldAdding(input.ops);
+    if (parent) return this.join(parent, { ...input, id }, 'names-held-entity', {});
+
     const cs: ChangeSet = {
       ...input,
-      id: input.id ?? uuidv7(),
+      id,
       evidence: input.evidence ?? [],
       createdAt: this.now().toISOString(),
       status: 'proposed',
     };
-    if (await this.store.records.getRecord<ChangeSet>(PREFIX, cs.id)) {
-      throw new Error(`changeset ${cs.id} already exists`);
-    }
     await this.save(cs);
 
     const result = await evaluatePolicy(this.policy, cs, { similarity: this.similarity });
     cs.decision = { ...result, at: this.now().toISOString() };
 
     if (result.action === 'apply') return this.apply(cs, 'applied');
+    if (result.action === 'hold') {
+      const twin = await this.heldProposingSame(cs);
+      if (twin) {
+        await this.store.records.deleteRecord(PREFIX, cs.id);
+        return this.join(twin.cs, cs, 'same-entity-proposed-again', twin.ids);
+      }
+    }
     cs.status = result.action === 'hold' ? 'held' : 'discarded';
     await this.save(cs);
     this.emit(`changeset:${cs.status}`, cs);
     return cs;
+  }
+
+  /**
+   * The held changeset that adds every entity `ops` name but neither put
+   * themselves nor find in the store — or null when nothing is missing, or no
+   * single held changeset supplies all of it (then the write goes ahead and
+   * fails as it would have).
+   */
+  private async heldAdding(ops: BatchOp[]): Promise<ChangeSet | null> {
+    const own = new Set(putIds(ops));
+    const missing: string[] = [];
+    for (const ref of new Set(referencedIds(ops))) {
+      if (own.has(ref)) continue;
+      let present = true;
+      try {
+        present = Boolean(await this.store.getEntity(ref as EntityId));
+      } catch {
+        // An id the store cannot even parse is not a held entity's.
+      }
+      if (!present) missing.push(ref);
+    }
+    if (!missing.length) return null;
+    for (const held of await this.list({ status: 'held' })) {
+      const supplies = new Set([...putIds(held.ops), ...Object.keys(held.aliases ?? {})]);
+      if (missing.every((m) => supplies.has(m))) return held;
+    }
+    return null;
+  }
+
+  /**
+   * A held changeset of the same source that already proposes one of the
+   * entities `cs` puts (same type, same name), with `cs`'s ids → its ids.
+   */
+  private async heldProposingSame(cs: ChangeSet): Promise<{ cs: ChangeSet; ids: Record<string, string> } | null> {
+    const mine = cs.ops.filter(isPut);
+    if (!mine.length || cs.ontologyOps?.length) return null;
+    for (const held of await this.list({ status: 'held', source: cs.source })) {
+      if (held.id === cs.id || held.ontologyOps?.length) continue;
+      const theirs = new Map(held.ops.filter(isPut).map((op) => [entityKey(op), String(op.entity.id)]));
+      const ids: Record<string, string> = {};
+      for (const op of mine) {
+        const kept = theirs.get(entityKey(op));
+        if (kept && op.entity.id) ids[String(op.entity.id)] = kept;
+      }
+      if (Object.keys(ids).length) return { cs: held, ids };
+    }
+    return null;
+  }
+
+  /**
+   * Fold `incoming` into the held changeset `target`: its ids renamed to the
+   * ids `target` keeps (`ids` plus the aliases `target` already has), a put
+   * of an entity `target` already puts replaces that entity's content (newest
+   * proposal wins, id kept), every other op appended once.
+   */
+  private async join(
+    target: ChangeSet,
+    incoming: ChangeSetInput & { id: string },
+    why: ChangeSetJoin['why'],
+    ids: Record<string, string>,
+  ): Promise<ChangeSet> {
+    const aliases = { ...(target.aliases ?? {}), ...ids };
+    const ops = withIds(incoming.ops).map((op) => renameIds(op, aliases));
+    const merged = [...target.ops];
+    const seen = new Set(merged.map(opKey));
+    for (const op of ops) {
+      if (isPut(op)) {
+        const at = merged.findIndex((o) => isPut(o) && String(o.entity.id) === String(op.entity.id));
+        if (at !== -1) {
+          const prev = merged[at] as Extract<BatchOp, { type: 'putEntity' }>;
+          merged[at] = { ...prev, ...op, entity: { ...prev.entity, ...op.entity, id: prev.entity.id } };
+          continue;
+        }
+      }
+      const key = opKey(op);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(op);
+    }
+    const evidence = [...target.evidence];
+    for (const e of incoming.evidence ?? []) {
+      if (!evidence.some((x) => x.kind === e.kind && x.ref === e.ref)) evidence.push(e);
+    }
+    target.ops = merged;
+    target.evidence = evidence;
+    if (Object.keys(aliases).length) target.aliases = aliases;
+    target.joined = [
+      ...(target.joined ?? []),
+      { id: incoming.id, at: this.now().toISOString(), why, rationale: incoming.rationale },
+    ];
+    await this.save(target);
+    this.emit('changeset:joined', target, incoming.id);
+    return target;
   }
 
   /** Accept a held changeset: its ops are applied now. */
@@ -377,6 +494,52 @@ function rank(cs: ChangeSet): number {
   if (cs.status === 'proposed') return round;
   if (cs.status === 'held') return round + 1;
   return round + 2 + (cs.review ? 1 : 0);
+}
+
+type PutOp = Extract<BatchOp, { type: 'putEntity' }>;
+
+const isPut = (op: BatchOp): op is PutOp => op.type === 'putEntity';
+
+/** Entity ids the ops create. */
+function putIds(ops: BatchOp[]): string[] {
+  return ops.filter(isPut).map((op) => String(op.entity.id ?? '')).filter(Boolean);
+}
+
+/** Entity ids the ops need to exist already. */
+function referencedIds(ops: BatchOp[]): string[] {
+  const out: string[] = [];
+  for (const op of ops) {
+    if (op.type === 'addRelation' || op.type === 'removeRelation') out.push(String(op.relation.from), String(op.relation.to));
+    else if (op.type === 'mergeAttributes' || op.type === 'deleteEntity') out.push(String(op.id));
+  }
+  return out;
+}
+
+/** "The same entity", across proposals: type plus name, case and spacing aside. */
+function entityKey(op: PutOp): string {
+  return `${op.entity.entityType}\u0000${op.entity.name.trim().replace(/\s+/g, ' ').toLowerCase()}`;
+}
+
+function renameIds(op: BatchOp, map: Record<string, string>): BatchOp {
+  const r = (id: unknown) => (map[String(id)] ?? id) as EntityId;
+  switch (op.type) {
+    case 'putEntity': return op.entity.id ? { ...op, entity: { ...op.entity, id: r(op.entity.id) } } : op;
+    case 'addRelation':
+    case 'removeRelation': return { ...op, relation: { ...op.relation, from: r(op.relation.from), to: r(op.relation.to) } };
+    case 'mergeAttributes':
+    case 'deleteEntity': return { ...op, id: r(op.id) };
+    default: return op;
+  }
+}
+
+/** Identity of an op for "already in the changeset". */
+function opKey(op: BatchOp): string {
+  switch (op.type) {
+    case 'addRelation':
+    case 'removeRelation': return `${op.type}:${op.relation.from}:${op.relation.type}:${op.relation.to}`;
+    case 'deleteEntity': return `deleteEntity:${op.id}`;
+    default: return `${op.type}:${JSON.stringify(op)}`;
+  }
 }
 
 /** Each written entity records the changeset it came from. */

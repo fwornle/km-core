@@ -18,6 +18,7 @@ export type {
   ChangeSetDecision,
   ChangeSetReview,
   ChangeSetRevert,
+  ChangeSetJoin,
   CurationAction,
   CurationRule,
   CurationPolicy,

@@ -171,6 +171,80 @@ describe('CurationGate', () => {
     expect((await store.getEntity(id as never))?.name).toBe('A thing');
   });
 
+  // A held entity is invisible until accepted. Writes that follow up on it
+  // join its changeset instead of failing or stacking copies (bulk accept on
+  // 2026-12-13 left 77 orphans and 23 duplicate insights without this).
+  test('a relation to a held entity joins its changeset and lands on accept', async () => {
+    const anchor = input();
+    const anchorId = (anchor.ops[0] as { entity: { id: string } }).entity.id;
+    await gate.submit(anchor);
+    const held = await gate.submit(input({ source: 'agent' }));
+    const heldId = (held.ops[0] as { entity: { id: string } }).entity.id;
+
+    const rel = await gate.submit(input({
+      source: 'consolidation',
+      ops: [{ type: 'addRelation', relation: { from: anchorId, to: heldId, type: 'contains' } } as never],
+      rationale: 'anchor the held one',
+    }));
+    expect(rel.id).toBe(held.id);
+    expect(rel.status).toBe('held');
+    expect(rel.joined).toEqual([expect.objectContaining({ why: 'names-held-entity', rationale: 'anchor the held one' })]);
+    expect(await gate.list({ status: 'failed' })).toHaveLength(0);
+    expect(await store.findRelations({ to: heldId as never })).toHaveLength(0);
+
+    await gate.accept(held.id, 'frank');
+    const edges = await store.findRelations({ from: anchorId as never, to: heldId as never });
+    expect(edges).toHaveLength(1);
+  });
+
+  test('a relation whose endpoint nobody adds still fails as before', async () => {
+    const cs = await gate.submit(input({
+      ops: [{ type: 'addRelation', relation: { from: mintEntityId(), to: mintEntityId(), type: 'contains' } } as never],
+    }));
+    expect(cs.status).toBe('failed');
+  });
+
+  test('the same entity proposed again while held replaces the held proposal instead of stacking', async () => {
+    const holdAll = new CurationGate(store, { policy: POLICY, similarity: async () => 0.95 });
+    const first = await holdAll.submit(input({
+      source: 'consolidation',
+      ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'Weekly Snapshot Tags', entityType: 'Insight', description: 'old' } }],
+    }));
+    expect(first.status).toBe('held');
+    const keptId = (first.ops[0] as { entity: { id: string } }).entity.id;
+
+    const againId = mintEntityId();
+    const again = await holdAll.submit(input({
+      source: 'consolidation',
+      ops: [{ type: 'putEntity', entity: { id: againId, name: '  weekly snapshot  tags', entityType: 'Insight', description: 'new' } }],
+    }));
+    expect(again.id).toBe(first.id);
+    expect(await holdAll.list({ status: 'held' })).toHaveLength(1);
+    expect(again.ops.filter((o) => o.type === 'putEntity')).toHaveLength(1);
+    expect((again.ops[0] as { entity: { id: string; description: string } }).entity).toMatchObject({ id: keptId, description: 'new' });
+    expect(again.aliases).toEqual({ [againId]: keptId });
+
+    // A later write naming the folded id is renamed to the kept one.
+    const anchor = input();
+    const anchorId = (anchor.ops[0] as { entity: { id: string } }).entity.id;
+    await holdAll.submit(anchor);
+    await holdAll.submit(input({
+      source: 'consolidation',
+      ops: [{ type: 'addRelation', relation: { from: anchorId, to: againId, type: 'has_insight' } } as never],
+    }));
+    await holdAll.accept(first.id, 'frank');
+    expect((await store.getEntity(keptId as never))?.description).toBe('new');
+    expect(await store.getEntity(againId as never)).toBeUndefined();
+    expect(await store.findRelations({ from: anchorId as never, to: keptId as never })).toHaveLength(1);
+  });
+
+  test('a different source proposing the same name is not folded', async () => {
+    const a = await gate.submit(input({ source: 'agent', ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'X', entityType: 'Insight' } }] }));
+    const b = await gate.submit(input({ source: 'gap-miner', ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'X', entityType: 'Insight' } }] }));
+    expect(b.id).not.toBe(a.id);
+    expect(await gate.list({ status: 'held' })).toHaveLength(2);
+  });
+
   test('reject leaves the graph untouched', async () => {
     const i = input({ source: 'agent' });
     const id = (i.ops[0] as { entity: { id: string } }).entity.id;
@@ -218,8 +292,9 @@ describe('CurationGate', () => {
 
   test('list filters, newest first; counts; survives reopen', async () => {
     const a = await gate.submit(input());
-    const b = await gate.submit(input({ source: 'agent', groupId: 'g1' }));
-    const c = await gate.submit(input({ source: 'agent', groupId: 'g1' }));
+    // Distinct entities: the same one proposed twice would fold into one held changeset.
+    const b = await gate.submit(input({ source: 'agent', groupId: 'g1', ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'B', entityType: 'Insight' } }] }));
+    const c = await gate.submit(input({ source: 'agent', groupId: 'g1', ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'C', entityType: 'Insight' } }] }));
     expect((await gate.list()).map((x) => x.id)).toEqual([c.id, b.id, a.id]);
     expect((await gate.list({ status: 'held' })).map((x) => x.id)).toEqual([c.id, b.id]);
     expect((await gate.list({ groupId: 'g1', limit: 1 })).map((x) => x.id)).toEqual([c.id]);
@@ -402,8 +477,8 @@ describe('CurationGate journal (review queue survives a rebuilt LevelDB)', () =>
   test('a fresh LevelDB gets the queue back from the journal', async () => {
     const first = await openStore('db1');
     const g1 = new CurationGate(first, { policy: POLICY, journalDir });
-    const held = await g1.submit(input({ source: 'agent' }));
-    const rejected = await g1.submit(input({ source: 'agent' }));
+    const held = await g1.submit(input({ source: 'agent', ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'Kept', entityType: 'Insight' } }] }));
+    const rejected = await g1.submit(input({ source: 'agent', ops: [{ type: 'putEntity', entity: { id: mintEntityId(), name: 'Rejected', entityType: 'Insight' } }] }));
     await g1.reject(rejected.id, 'frank');
     await first.close();
 

@@ -103,6 +103,24 @@ export interface ChangeSet {
   undo?: ChangeSetUndo;
   /** Each time it was undone, newest last. */
   reverts?: ChangeSetRevert[];
+  /**
+   * Held only: later submissions folded into this one instead of being
+   * stored on their own (CurationGate.submit). A write that names an entity
+   * this changeset adds joins it, so it lands when the entity does; a newer
+   * held proposal of the same entity (same source, type and name) replaces
+   * the entity's content here instead of stacking a second copy.
+   */
+  joined?: ChangeSetJoin[];
+  /** Entity ids a folded proposal minted → the id this changeset keeps. */
+  aliases?: Record<string, string>;
+}
+
+export interface ChangeSetJoin {
+  /** The id the folded submission would have had. */
+  id: string;
+  at: string;
+  why: 'names-held-entity' | 'same-entity-proposed-again';
+  rationale: string;
 }
 
 export interface ChangeSetRevert extends ChangeSetReview {
@@ -113,7 +131,7 @@ export interface ChangeSetRevert extends ChangeSetReview {
 /** What a writer hands to `submit()`: everything but the bookkeeping. */
 export type ChangeSetInput = Omit<
   ChangeSet,
-  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'reverts'
+  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'reverts' | 'joined' | 'aliases'
 > & { id?: string };
 
 export type CurationAction = 'apply' | 'hold' | 'discard';
