@@ -162,6 +162,9 @@ export class Exporter {
     if (pending !== null) {
       await this.exportJson(pending);
     }
+    // A debounced write that already fired is fire-and-forget: wait for it
+    // too, so close() never returns while a file is still being renamed.
+    await this.queue;
   }
 
   /**
