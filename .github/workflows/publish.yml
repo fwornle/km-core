@@ -1,7 +1,18 @@
-name: Publish (manual)
+name: Publish
+
+# A `v<version>` tag publishes a GitHub release with the npm tarball attached.
+# Consumers pin that URL (OKM: `"@fwornle/km-core":
+# "https://github.com/fwornle/km-core/releases/download/v0.2.0/fwornle-km-core-0.2.0.tgz"`),
+# so a tarball is immutable once released: bump the version for any change.
+# workflow_dispatch packs without releasing (a dry run).
 
 on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   pack:
@@ -12,6 +23,11 @@ jobs:
         with:
           node-version: '22.x'
           cache: 'npm'
+      - name: Tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          [ "${GITHUB_REF_NAME}" = "v${v}" ] || { echo "tag ${GITHUB_REF_NAME} != package.json v${v}"; exit 1; }
       - run: npm ci
       - run: npm run build
       - run: npm test
@@ -20,3 +36,11 @@ jobs:
         with:
           name: km-core-tgz
           path: '*.tgz'
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" ./*.tgz \
+            --title "km-core ${GITHUB_REF_NAME}" \
+            --notes "$(awk '/^## \[/{n++} n==1' CHANGELOG.md)"

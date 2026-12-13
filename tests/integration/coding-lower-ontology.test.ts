@@ -54,7 +54,10 @@ function resolveRepoOntologyDir(): string {
   );
 }
 
-const SOURCE_DIR = resolveRepoOntologyDir();
+// These suites check the coding repo's ontology data; a standalone km-core
+// checkout (CI) has none, so they skip there instead of failing.
+const CODING_ONTOLOGY = (() => { try { return resolveRepoOntologyDir(); } catch { return null; } })();
+const SOURCE_DIR = CODING_ONTOLOGY ?? '';
 
 // The 10 L2 class names locked by Phase 57 D-09 and Plan 02 Task 1.
 const L2_CLASS_NAMES = [
@@ -72,7 +75,7 @@ const L2_CLASS_NAMES = [
 
 const L1_PARENTS = new Set(['Component', 'SubComponent', 'Detail']);
 
-describe('coding.lower.json (Phase 57 Plan 02)', () => {
+describe.skipIf(!CODING_ONTOLOGY)('coding.lower.json (Phase 57 Plan 02)', () => {
   let tmpdir: string;
   let registry: OntologyRegistry;
   let stderrSpy: ReturnType<typeof vi.spyOn>;
