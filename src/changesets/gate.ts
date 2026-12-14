@@ -559,7 +559,19 @@ function checkInput(input: ChangeSetInput): void {
   if (!Array.isArray(onto)) throw new Error('ontologyOps must be a list');
   if (onto.length && input.kind !== 'ontology') throw new Error('ontologyOps belong to kind ontology');
   onto.forEach(checkOntologyOp);
-  if (input.ops.length === 0 && onto.length === 0) throw new Error('changeset has no ops');
+  const edits = input.sourceEdits ?? [];
+  if (!Array.isArray(edits)) throw new Error('sourceEdits must be a list');
+  if (edits.length && input.kind !== 'source-edit') throw new Error('sourceEdits belong to kind source-edit');
+  if (input.kind === 'source-edit') {
+    if (input.ops.length || onto.length) throw new Error('a source-edit changeset changes no graph: ops and ontologyOps must be empty');
+    if (!input.finding && edits.length === 0) throw new Error('a source-edit changeset needs sourceEdits or a finding');
+    for (const e of edits) {
+      if (!e?.target?.kind || !e.target.source || !e.target.itemId) throw new Error('sourceEdit needs target { kind, source, itemId }');
+      if (typeof e.current !== 'string' || typeof e.proposed !== 'string' || typeof e.action !== 'string') {
+        throw new Error('sourceEdit needs current, proposed and action strings');
+      }
+    }
+  } else if (input.ops.length === 0 && onto.length === 0) throw new Error('changeset has no ops');
   const p = input.provenance;
   if (!p || !p.provider || !p.model || !p.runId || !p.timestamp) {
     throw new Error('changeset needs provenance { provider, model, runId, timestamp }');

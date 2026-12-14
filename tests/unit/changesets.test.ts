@@ -290,6 +290,33 @@ describe('CurationGate', () => {
     expect(n).toBe(0);
   });
 
+  test('a source-edit changeset is held, and accepting it records the decision without touching the graph', async () => {
+    const edit = {
+      target: { kind: 'pack', source: 'pack-raas', itemId: 'pack-raas:content/jobs.md', url: 'https://g/x#L2' },
+      current: 'Submit jobs with POST /v1/jobs.',
+      proposed: 'Submit jobs with POST /v2/jobs.',
+      action: 'pull-request',
+    };
+    const before = (await store.allEntities()).length;
+    const cs = await gate.submit(input({ source: 'source-alignment', kind: 'source-edit', ops: [], sourceEdits: [edit], finding: { id: 'f1', kind: 'outdated' } }));
+    expect(cs.status).toBe('held');
+    const accepted = await gate.accept(cs.id, 'frank');
+    expect(accepted.status).toBe('accepted');
+    expect(accepted.sourceEdits).toEqual([edit]);
+    expect(accepted.finding).toEqual({ id: 'f1', kind: 'outdated' });
+    expect((await store.allEntities()).length).toBe(before);
+    // revert has nothing to restore and just records it
+    expect((await gate.revert(cs.id, 'frank', 'wrong call', { hold: true })).status).toBe('held');
+  });
+
+  test('source-edit input is checked', async () => {
+    const se = (over: Partial<ChangeSetInput>) => input({ source: 'source-alignment', kind: 'source-edit', ops: [], ...over });
+    await expect(gate.submit(se({}))).rejects.toThrow(/needs sourceEdits or a finding/);
+    await expect(gate.submit(se({ ops: input().ops, finding: {} }))).rejects.toThrow(/changes no graph/);
+    await expect(gate.submit(se({ sourceEdits: [{ target: { kind: 'pack' }, current: '', proposed: '', action: 'none' }] as never }))).rejects.toThrow(/target \{ kind, source, itemId \}/);
+    await expect(gate.submit(input({ sourceEdits: [{ target: { kind: 'pack', source: 's', itemId: 'i' }, current: '', proposed: '', action: 'none' }] }))).rejects.toThrow(/belong to kind source-edit/);
+  });
+
   test('input is checked', async () => {
     await expect(gate.submit(input({ ops: [] }))).rejects.toThrow(/no ops/);
     await expect(gate.submit(input({ rationale: ' ' }))).rejects.toThrow(/rationale/);
