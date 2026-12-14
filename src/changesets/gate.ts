@@ -321,6 +321,21 @@ export class CurationGate extends EventEmitter {
   }
 
   /**
+   * Withdraw a held changeset: its producer no longer proposes it (e.g. a
+   * source-alignment finding a later run reports as resolved). It becomes
+   * `discarded` with who withdrew it and why. Not a review decision, so it
+   * does not count as a rejection.
+   */
+  async withdraw(id: string, by: string, note?: string): Promise<ChangeSet> {
+    const cs = await this.requireHeld(id);
+    cs.review = { by, at: this.now().toISOString(), ...(note ? { note } : {}) };
+    cs.status = 'discarded';
+    await this.save(cs);
+    this.emit('changeset:withdrawn', cs);
+    return cs;
+  }
+
+  /**
    * Undo an applied or accepted changeset: put back what its ops changed.
    * Refuses when an entity it touched has changed since (unless `force`),
    * and for changesets applied before undo was recorded.

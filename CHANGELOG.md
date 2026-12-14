@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.5] - unreleased
+
+### Added
+
+- **Withdraw a held changeset.** `CurationGate.withdraw(id, by, note?)` and
+  `POST /api/v1/changesets/:id/withdraw`: the producer takes back a proposal
+  still in review (e.g. a source-alignment finding a later run reports as
+  resolved, or folded into a broader one). It becomes `discarded` with
+  `review.by` / `review.note`; not a rejection, so a reviewer's precision is
+  untouched. Only held changesets (409 otherwise). Event `changeset:withdrawn`.
+
 ## [0.2.4] - 2026-12-14
 
 ### Added

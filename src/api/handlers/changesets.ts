@@ -196,7 +196,8 @@ export function changesetRoutes(opts: KmCoreRouterOptions = {}): RouteDescriptor
     },
   });
 
-  for (const verb of ['accept', 'reject'] as const) {
+  // withdraw (0.2.5): the producer takes back a held proposal → discarded, not rejected.
+  for (const verb of ['accept', 'reject', 'withdraw'] as const) {
     routes.push({
       method: 'post',
       path: `/changesets/:id/${verb}`,
@@ -213,7 +214,9 @@ export function changesetRoutes(opts: KmCoreRouterOptions = {}): RouteDescriptor
         }
         const cs = verb === 'accept'
           ? await gate.accept(id, reviewer(req), req.body?.note)
-          : await gate.reject(id, reviewer(req), req.body?.note);
+          : verb === 'reject'
+            ? await gate.reject(id, reviewer(req), req.body?.note)
+            : await gate.withdraw(id, reviewer(req), req.body?.note);
         res.status(cs.status === 'failed' ? 422 : 200).json({ success: cs.status !== 'failed', data: cs, ...(cs.error ? { error: cs.error } : {}) });
       },
     });
