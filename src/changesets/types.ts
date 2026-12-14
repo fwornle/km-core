@@ -68,6 +68,8 @@ export interface ChangeSetDecision {
   reason: string;
   /** The near-duplicate score, when a rule asked for one. */
   similarity?: number;
+  /** The existing entity that score is against, when the scorer named it. */
+  similarTo?: string;
   at: string;
 }
 

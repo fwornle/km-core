@@ -311,7 +311,7 @@ export type {
 // reviewable unit, applied / held / discarded by the KB's policy.
 export { CurationGate, evaluatePolicy, validatePolicy, gatedStore, CHANGESET_SOURCES, CHANGESET_KINDS, applyOntologyOps, revertOntologyOps, checkOntologyOp } from './changesets/index.js';
 export type {
-  CurationGateOptions, ListFilter, PolicyContext, PolicyResult, GatedStore, ChangeContext,
+  CurationGateOptions, ListFilter, PolicyContext, PolicyResult, SimilarityScore, GatedStore, ChangeContext,
   ChangeSet, ChangeSetInput, ChangeSetSource, ChangeSetKind, ChangeSetStatus,
   ChangeSetEvidence, ChangeSetDecision, ChangeSetReview,
   CurationAction, CurationRule, CurationPolicy, OntologyOp, OntologyUndoEntry,
