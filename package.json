@@ -1,6 +1,6 @@
 {
   "name": "@fwornle/km-core",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "module",
   "description": "Shared KM core: canonical Entity/Relation types, GraphKMStore (Graphology + LevelDB + JSON export), UUIDv7 stamping",
   "main": "dist/index.js",

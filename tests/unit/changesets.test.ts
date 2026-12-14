@@ -267,6 +267,15 @@ describe('CurationGate', () => {
     await expect(gate.accept(held.id, 'frank')).rejects.toThrow(/rejected, not held/);
   });
 
+  test('withdraw: the producer takes a held proposal back — discarded, with who and why, not a rejection', async () => {
+    const held = await gate.submit(input({ source: 'agent' }));
+    const w = await gate.withdraw(held.id, 'align', 'resolved in run r2');
+    expect(w.status).toBe('discarded');
+    expect(w.review).toMatchObject({ by: 'align', note: 'resolved in run r2' });
+    expect(await gate.list({ status: 'rejected' })).toHaveLength(0);
+    await expect(gate.withdraw(held.id, 'align')).rejects.toThrow(/discarded, not held/);
+  });
+
   test('discard writes nothing', async () => {
     const cs = await gate.submit(input({
       source: 'gap-miner',
