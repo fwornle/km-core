@@ -27,9 +27,24 @@ import {
   type ChangeSetJoin,
   type ChangeSetStatus,
   type CurationPolicy,
+  type SourceEditOutcome,
+  SOURCE_EDIT_OUTCOME_STATUSES,
 } from './types.js';
 
 const PREFIX = 'changeset';
+const SETTINGS_PREFIX = 'changeset-settings';
+
+/**
+ * A producer's settings, kept with the KB so its viewer can change them
+ * (e.g. what accepting a source-alignment finding does). km-core stores the
+ * document as given; the producer validates it.
+ */
+export interface ProducerSettings {
+  source: string;
+  settings: Record<string, unknown>;
+  by: string;
+  at: string;
+}
 
 /**
  * Statuses a person has to see or decided on. These are written to the
@@ -468,6 +483,76 @@ export class CurationGate extends EventEmitter {
     return cs;
   }
 
+  /**
+   * Record what carrying out an accepted source-edit changeset did. The
+   * applier lives outside the KB; this only keeps its result next to the
+   * decision, so the review shows whether the PR / comment / issue exists.
+   */
+  async recordOutcome(id: string, outcome: Omit<SourceEditOutcome, 'at'> & { at?: string }): Promise<ChangeSet> {
+    const cs = await this.get(id);
+    if (!cs) throw new Error(`changeset ${id} not found`);
+    if (cs.kind !== 'source-edit') throw new Error(`changeset ${id} is kind ${cs.kind}: outcomes belong to source-edit`);
+    if (cs.status !== 'accepted') throw new Error(`changeset ${id} is ${cs.status}, not accepted`);
+    const n = cs.sourceEdits?.length ?? 0;
+    if (!Number.isInteger(outcome.edit) || outcome.edit < -1 || outcome.edit >= n) {
+      throw new Error(`outcome edit must be -1 or an index below ${n}`);
+    }
+    if (!SOURCE_EDIT_OUTCOME_STATUSES.includes(outcome.status)) {
+      throw new Error(`outcome status must be one of ${SOURCE_EDIT_OUTCOME_STATUSES.join(', ')}`);
+    }
+    if (typeof outcome.action !== 'string' || !outcome.action) throw new Error('outcome needs an action');
+    const entry: SourceEditOutcome = {
+      edit: outcome.edit,
+      action: outcome.action,
+      status: outcome.status,
+      ...(outcome.ref ? { ref: String(outcome.ref) } : {}),
+      ...(outcome.error ? { error: String(outcome.error) } : {}),
+      by: outcome.by || 'unknown',
+      at: outcome.at ?? this.now().toISOString(),
+    };
+    cs.outcomes = [...(cs.outcomes ?? []), entry];
+    await this.save(cs);
+    this.emit('changeset:outcome', cs, entry);
+    return cs;
+  }
+
+  /** A producer's settings document, or undefined when none was saved. */
+  async getSettings(source: string): Promise<ProducerSettings | undefined> {
+    const have = await this.store.records.getRecord<ProducerSettings>(SETTINGS_PREFIX, source);
+    if (have) return have;
+    const file = this.settingsFile(source);
+    if (!file || !fs.existsSync(file)) return undefined;
+    try {
+      const doc = JSON.parse(fs.readFileSync(file, 'utf8')) as ProducerSettings;
+      await this.store.records.putRecord(SETTINGS_PREFIX, source, doc);
+      return doc;
+    } catch (err) {
+      process.stderr.write(`[km-core/changesets] settings file for ${source} unreadable, ignored: ${err instanceof Error ? err.message : String(err)}\n`);
+      return undefined;
+    }
+  }
+
+  /** Replace a producer's settings document (journaled like a decision). */
+  async setSettings(source: string, settings: Record<string, unknown>, by: string): Promise<ProducerSettings> {
+    if (!CHANGESET_SOURCES.includes(source as (typeof CHANGESET_SOURCES)[number])) throw new Error(`unknown changeset source: ${source}`);
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('settings must be an object');
+    const doc: ProducerSettings = { source, settings, by: by || 'unknown', at: this.now().toISOString() };
+    await this.store.records.putRecord(SETTINGS_PREFIX, source, doc);
+    const file = this.settingsFile(source);
+    if (file) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, file);
+    }
+    this.emit('changeset:settings', doc);
+    return doc;
+  }
+
+  private settingsFile(source: string): string | null {
+    return this.journalDir ? path.join(this.journalDir, 'settings', `${source}.json`) : null;
+  }
+
   private async requireHeld(id: string): Promise<ChangeSet> {
     const cs = await this.get(id);
     if (!cs) throw new Error(`changeset ${id} not found`);
@@ -493,7 +578,8 @@ function rank(cs: ChangeSet): number {
   const round = (cs.reverts?.length ?? 0) * 10;
   if (cs.status === 'proposed') return round;
   if (cs.status === 'held') return round + 1;
-  return round + 2 + (cs.review ? 1 : 0);
+  // Each recorded outcome is a later state of the same decision.
+  return round + 2 + (cs.review ? 1 : 0) + (cs.outcomes?.length ?? 0) / 1000;
 }
 
 type PutOp = Extract<BatchOp, { type: 'putEntity' }>;

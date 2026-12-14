@@ -99,6 +99,12 @@ export interface ChangeSet {
   sourceEdits?: SourceEdit[];
   /** The finding a source-edit changeset came from, as its producer wrote it. */
   finding?: Record<string, unknown>;
+  /**
+   * What carrying out an accepted source-edit did, one entry per attempt,
+   * newest last (recordOutcome). The applier runs outside the KB — it holds
+   * the credentials for Confluence, git and the issue tracker.
+   */
+  outcomes?: SourceEditOutcome[];
   provenance: ProvenanceStamp;
   rationale: string;
   evidence: ChangeSetEvidence[];
@@ -147,6 +153,22 @@ export interface SourceEdit {
   action: string;
 }
 
+export interface SourceEditOutcome {
+  /** Index into `sourceEdits`; -1 for the changeset as a whole (e.g. an undecided finding). */
+  edit: number;
+  /** The action that ran — the one configured when it ran, which can differ from `SourceEdit.action`. */
+  action: string;
+  status: 'done' | 'failed' | 'skipped';
+  /** Where the result is: the PR, comment, issue or page version URL, or a file path. */
+  ref?: string;
+  /** What went wrong, or why it was skipped. */
+  error?: string;
+  by: string;
+  at: string;
+}
+
+export const SOURCE_EDIT_OUTCOME_STATUSES = ['done', 'failed', 'skipped'] as const;
+
 export interface ChangeSetJoin {
   /** The id the folded submission would have had. */
   id: string;
@@ -163,7 +185,7 @@ export interface ChangeSetRevert extends ChangeSetReview {
 /** What a writer hands to `submit()`: everything but the bookkeeping. */
 export type ChangeSetInput = Omit<
   ChangeSet,
-  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'reverts' | 'joined' | 'aliases'
+  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'reverts' | 'joined' | 'aliases' | 'outcomes'
 > & { id?: string };
 
 export type CurationAction = 'apply' | 'hold' | 'discard';

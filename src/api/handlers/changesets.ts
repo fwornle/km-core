@@ -54,6 +54,17 @@ export function changesetRoutes(opts: KmCoreRouterOptions = {}): RouteDescriptor
     },
   });
 
+  // A producer's settings (e.g. what accepting a source-alignment finding
+  // does), written by its viewer's config button. Before /changesets/:id.
+  routes.push({
+    method: 'get',
+    path: '/changesets/settings/:source',
+    handler: async (req, res) => {
+      const doc = await gate.getSettings(String(req.params.source));
+      res.json({ success: true, data: doc ?? null });
+    },
+  });
+
   routes.push({
     method: 'get',
     path: '/changesets/:id',
@@ -75,6 +86,51 @@ export function changesetRoutes(opts: KmCoreRouterOptions = {}): RouteDescriptor
     handler: async (req, res) => {
       const cs = await gate.submit(req.body as ChangeSetInput);
       res.status(cs.status === 'failed' ? 422 : 201).json({ success: cs.status !== 'failed', data: cs, ...(cs.error ? { error: cs.error } : {}) });
+    },
+  });
+
+  routes.push({
+    method: 'put',
+    path: '/changesets/settings/:source',
+    handler: async (req, res) => {
+      const settings = req.body?.settings;
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+        res.status(400).json({ success: false, error: 'settings {} required' });
+        return;
+      }
+      try {
+        const doc = await gate.setSettings(String(req.params.source), settings as Record<string, unknown>, reviewer(req));
+        res.json({ success: true, data: doc });
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  // What carrying out an accepted source-edit did (the applier runs outside the KB).
+  routes.push({
+    method: 'post',
+    path: '/changesets/:id/outcome',
+    handler: async (req, res) => {
+      const id = String(req.params.id);
+      if (!(await gate.get(id))) {
+        res.status(404).json({ success: false, error: `changeset ${id} not found` });
+        return;
+      }
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      try {
+        const cs = await gate.recordOutcome(id, {
+          edit: Number(b.edit),
+          action: String(b.action ?? ''),
+          status: b.status as 'done' | 'failed' | 'skipped',
+          ...(typeof b.ref === 'string' ? { ref: b.ref } : {}),
+          ...(typeof b.error === 'string' ? { error: b.error } : {}),
+          by: reviewer(req),
+        });
+        res.json({ success: true, data: cs });
+      } catch (err) {
+        res.status(409).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+      }
     },
   });
 
