@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.3] - 2026-12-14
+
+### Added
+
+- **`source-edit` changesets** (source `source-alignment`): edits to a source
+  outside the graph — a Confluence page, a knowledge-pack file, code — as a
+  `sourceEdits` list (target, current text, proposed text, action) plus the
+  `finding` they came from. They go through the same policy and review as
+  graph changes; accepting one changes nothing in the graph and records the
+  decision, for an applier listening for `changeset:accepted` to carry out.
+- **A decision names what a near-duplicate matched.** The similarity hook may
+  return `{ score, match }`; the decision then carries `similarTo` (the
+  existing entity's id), so a reviewer can compare the two. A bare number
+  still works.
+
 ## [0.2.2] - 2026-12-13
 
 ### Fixed

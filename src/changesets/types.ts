@@ -21,6 +21,7 @@ export const CHANGESET_SOURCES = [
   'agent',
   'human',
   'migration',
+  'source-alignment',
 ] as const;
 export type ChangeSetSource = (typeof CHANGESET_SOURCES)[number];
 
@@ -32,6 +33,7 @@ export const CHANGESET_KINDS = [
   'delete',
   'reclassify',
   'ontology',
+  'source-edit',
 ] as const;
 export type ChangeSetKind = (typeof CHANGESET_KINDS)[number];
 
@@ -88,6 +90,15 @@ export interface ChangeSet {
   ops: BatchOp[];
   /** Class edits (kind `ontology` only); applied to the gate's ontology directory. */
   ontologyOps?: OntologyOp[];
+  /**
+   * Edits to a source OUTSIDE the graph — a Confluence page, a knowledge-pack
+   * file, code (kind `source-edit` only). Accepting one changes nothing in the
+   * graph: it records the decision, and whatever `action` names is carried
+   * out by an applier listening for `changeset:accepted`.
+   */
+  sourceEdits?: SourceEdit[];
+  /** The finding a source-edit changeset came from, as its producer wrote it. */
+  finding?: Record<string, unknown>;
   provenance: ProvenanceStamp;
   rationale: string;
   evidence: ChangeSetEvidence[];
@@ -115,6 +126,25 @@ export interface ChangeSet {
   joined?: ChangeSetJoin[];
   /** Entity ids a folded proposal minted → the id this changeset keeps. */
   aliases?: Record<string, string>;
+}
+
+export interface SourceEdit {
+  target: {
+    /** confluence | pack | mkdocs | code, or another source kind */
+    kind: string;
+    /** The source's id in the producer's config. */
+    source: string;
+    /** The item inside it: `confluence:<pageId>`, `<source>:<path>`. */
+    itemId: string;
+    title?: string;
+    url?: string;
+    locator?: Record<string, unknown>;
+  };
+  /** The text as it is now ('' = nothing there yet: an addition). */
+  current: string;
+  proposed: string;
+  /** What accepting it does: edit | comment | change-request | pull-request | issue | draft-pr | none. */
+  action: string;
 }
 
 export interface ChangeSetJoin {
