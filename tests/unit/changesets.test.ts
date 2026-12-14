@@ -309,6 +309,31 @@ describe('CurationGate', () => {
     expect((await gate.revert(cs.id, 'frank', 'wrong call', { hold: true })).status).toBe('held');
   });
 
+  test('an accepted source-edit records what carrying it out did; nothing else takes outcomes', async () => {
+    const edit = { target: { kind: 'pack', source: 'p', itemId: 'p:a.md' }, current: 'a', proposed: 'b', action: 'pull-request' };
+    const cs = await gate.submit(input({ source: 'source-alignment', kind: 'source-edit', ops: [], sourceEdits: [edit], finding: { id: 'f2' } }));
+    const done = { edit: 0, action: 'draft-pr', status: 'done' as const, ref: 'https://g/pr/7', by: 'align' };
+    await expect(gate.recordOutcome(cs.id, done)).rejects.toThrow(/is held, not accepted/);
+    await gate.accept(cs.id, 'frank');
+    await expect(gate.recordOutcome(cs.id, { ...done, edit: 1 })).rejects.toThrow(/index below 1/);
+    await expect(gate.recordOutcome(cs.id, { ...done, status: 'maybe' as never })).rejects.toThrow(/status must be one of/);
+    await gate.recordOutcome(cs.id, { edit: 0, action: 'draft-pr', status: 'failed', error: 'push rejected', by: 'align' });
+    const after = await gate.recordOutcome(cs.id, done);
+    expect(after.outcomes?.map((o) => [o.status, o.action, o.ref ?? o.error])).toEqual([['failed', 'draft-pr', 'push rejected'], ['done', 'draft-pr', 'https://g/pr/7']]);
+    expect((await gate.get(cs.id))?.outcomes).toHaveLength(2);
+    const plain = await gate.submit(input({ source: 'agent' }));
+    await gate.accept(plain.id, 'frank');
+    await expect(gate.recordOutcome(plain.id, done)).rejects.toThrow(/outcomes belong to source-edit/);
+  });
+
+  test('producer settings: stored as given, unknown producers refused', async () => {
+    expect(await gate.getSettings('source-alignment')).toBeUndefined();
+    const doc = await gate.setSettings('source-alignment', { actions: { pack: { default: 'draft-pr' } } }, 'frank');
+    expect(doc).toMatchObject({ source: 'source-alignment', by: 'frank', settings: { actions: { pack: { default: 'draft-pr' } } } });
+    expect((await gate.getSettings('source-alignment'))?.settings).toEqual({ actions: { pack: { default: 'draft-pr' } } });
+    await expect(gate.setSettings('nobody', {}, 'frank')).rejects.toThrow(/unknown changeset source/);
+  });
+
   test('source-edit input is checked', async () => {
     const se = (over: Partial<ChangeSetInput>) => input({ source: 'source-alignment', kind: 'source-edit', ops: [], ...over });
     await expect(gate.submit(se({}))).rejects.toThrow(/needs sourceEdits or a finding/);
@@ -457,6 +482,27 @@ describe('/api/v1/changesets', () => {
     expect((await request(app).post('/api/v1/changesets/nope/accept').send({})).status).toBe(404);
   });
 
+  test('settings and outcomes over HTTP', async () => {
+    expect((await request(app).get('/api/v1/changesets/settings/source-alignment')).body).toEqual({ success: true, data: null });
+    const put = await request(app).put('/api/v1/changesets/settings/source-alignment').set('x-reviewer', 'frank').send({ settings: { actions: { code: { default: 'issue' } } } });
+    expect(put.body.data).toMatchObject({ by: 'frank', settings: { actions: { code: { default: 'issue' } } } });
+    expect((await request(app).get('/api/v1/changesets/settings/source-alignment')).body.data.settings.actions.code.default).toBe('issue');
+    expect((await request(app).put('/api/v1/changesets/settings/source-alignment').send({ settings: [] })).status).toBe(400);
+    expect((await request(app).put('/api/v1/changesets/settings/nobody').send({ settings: {} })).status).toBe(400);
+
+    const sub = await request(app).post('/api/v1/changesets').send(input({
+      source: 'source-alignment', kind: 'source-edit', ops: [], finding: { id: 'f' },
+      sourceEdits: [{ target: { kind: 'code', source: 'c', itemId: 'c:x.ts' }, current: 'x', proposed: 'y', action: 'issue' }],
+    }));
+    const id = sub.body.data.id;
+    expect((await request(app).post(`/api/v1/changesets/${id}/outcome`).send({ edit: 0, action: 'issue', status: 'done' })).status).toBe(409);
+    await request(app).post(`/api/v1/changesets/${id}/accept`).send({ by: 'frank' });
+    const out = await request(app).post(`/api/v1/changesets/${id}/outcome`).set('x-reviewer', 'align').send({ edit: 0, action: 'issue', status: 'done', ref: 'https://g/issues/3' });
+    expect(out.status).toBe(200);
+    expect(out.body.data.outcomes).toEqual([expect.objectContaining({ edit: 0, status: 'done', ref: 'https://g/issues/3', by: 'align' })]);
+    expect((await request(app).post('/api/v1/changesets/nope/outcome').send({})).status).toBe(404);
+  });
+
   test('bulk accept reports per id', async () => {
     const a = (await request(app).post('/api/v1/changesets').send(input({ source: 'agent' }))).body.data.id;
     const b = (await request(app).post('/api/v1/changesets').send(input())).body.data.id; // applied
@@ -530,6 +576,21 @@ describe('CurationGate journal (review queue survives a rebuilt LevelDB)', () =>
     // And it can still be accepted after the rebuild.
     await g2.accept(held.id, 'frank');
     expect((await g2.get(held.id))?.status).toBe('accepted');
+    await rebuilt.close();
+  });
+
+  test('settings and outcomes survive a rebuilt LevelDB', async () => {
+    const first = await openStore('db1');
+    const g1 = new CurationGate(first, { policy: POLICY, journalDir });
+    await g1.setSettings('source-alignment', { actions: { pack: { default: 'none' } } }, 'frank');
+    const cs = await g1.submit(input({ source: 'source-alignment', kind: 'source-edit', ops: [], finding: { id: 'f' } }));
+    await g1.accept(cs.id, 'frank');
+    await g1.recordOutcome(cs.id, { edit: -1, action: 'none', status: 'skipped', error: 'undecided', by: 'align' });
+    await first.close();
+    const rebuilt = await openStore('db2');
+    const g2 = new CurationGate(rebuilt, { policy: POLICY, journalDir });
+    expect((await g2.getSettings('source-alignment'))?.settings).toEqual({ actions: { pack: { default: 'none' } } });
+    expect((await g2.get(cs.id))?.outcomes?.map((o) => o.status)).toEqual(['skipped']);
     await rebuilt.close();
   });
 

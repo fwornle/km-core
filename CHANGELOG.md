@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.4] - 2026-12-14
+
+### Added
+
+- **Outcomes on source-edit changesets.** `CurationGate.recordOutcome(id, …)`
+  and `POST /api/v1/changesets/:id/outcome` record what carrying out an
+  accepted `source-edit` did — per edit: the action that ran, `done` /
+  `failed` / `skipped`, a `ref` (the PR, comment, issue or page version) or
+  the `error`. The applier runs outside the KB (it holds the credentials);
+  the review shows whether the change exists. Event `changeset:outcome`.
+- **Producer settings.** `getSettings` / `setSettings` and
+  `GET|PUT /api/v1/changesets/settings/:source` keep one settings document
+  per changeset source next to the queue — e.g. what accepting a
+  source-alignment finding does, set from the viewer's config button.
+  km-core stores it as given; the producer validates it. Journaled like
+  decisions, so it survives a rebuilt LevelDB.
+
 ## [0.2.3] - 2026-12-14
 
 ### Added
