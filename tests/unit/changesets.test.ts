@@ -95,6 +95,18 @@ describe('evaluatePolicy', () => {
     expect(calls).toBe(1);
   });
 
+  test('a scorer that names its best match puts it on the decision', async () => {
+    const r = await evaluatePolicy(POLICY, asCs(input({ source: 'consolidation' })), {
+      similarity: async () => ({ score: 0.93, match: 'existing-1' }),
+    });
+    expect(r).toMatchObject({ action: 'hold', reason: 'near-duplicate', similarity: 0.93, similarTo: 'existing-1' });
+    // below the threshold the next rule decides, and still says what it compared with
+    const low = await evaluatePolicy(POLICY, asCs(input({ source: 'consolidation' })), {
+      similarity: async () => ({ score: 0.5, match: 'existing-2' }),
+    });
+    expect(low).toMatchObject({ action: 'apply', similarity: 0.5, similarTo: 'existing-2' });
+  });
+
   test('layer and entityType rules', async () => {
     expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis', layer: 'L1' })))).action).toBe('hold');
     expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis', layer: 'L3' })))).action).toBe('apply');

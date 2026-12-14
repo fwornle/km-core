@@ -52,9 +52,16 @@ export interface PolicyContext {
   /**
    * Highest similarity of the changeset's new content to what the KB
    * already holds (0–1). Called at most once, and only when a rule that
-   * could otherwise match has `nearDuplicateAbove`.
+   * could otherwise match has `nearDuplicateAbove`. May also name the
+   * entity it matched best (`match`), so a reviewer can compare the two.
    */
-  similarity?: (cs: ChangeSet) => Promise<number>;
+  similarity?: (cs: ChangeSet) => Promise<number | SimilarityScore>;
+}
+
+export interface SimilarityScore {
+  score: number;
+  /** Id of the existing entity the changeset matched best. */
+  match?: string;
 }
 
 export interface PolicyResult {
@@ -62,6 +69,7 @@ export interface PolicyResult {
   rule: number;
   reason: string;
   similarity?: number;
+  similarTo?: string;
 }
 
 const asList = <T>(v: T | T[] | undefined): T[] | undefined =>
@@ -102,6 +110,7 @@ export async function evaluatePolicy(
   ctx: PolicyContext = {},
 ): Promise<PolicyResult> {
   let similarity: number | undefined;
+  let similarTo: string | undefined;
   let similarityKnown = false;
 
   for (let i = 0; i < policy.rules.length; i++) {
@@ -110,7 +119,12 @@ export async function evaluatePolicy(
     if (rule.nearDuplicateAbove !== undefined) {
       if (!ctx.similarity) continue; // cannot tell — the rule does not apply
       if (!similarityKnown) {
-        similarity = await ctx.similarity(cs);
+        const got = await ctx.similarity(cs);
+        if (typeof got === 'number') similarity = got;
+        else {
+          similarity = got.score;
+          if (got.match) similarTo = got.match;
+        }
         similarityKnown = true;
       }
       if (!(similarity! > rule.nearDuplicateAbove)) continue;
@@ -120,6 +134,7 @@ export async function evaluatePolicy(
       rule: i,
       reason: rule.reason ?? `rule ${i + 1} (${describe(rule)})`,
       ...(similarityKnown ? { similarity } : {}),
+      ...(similarTo ? { similarTo } : {}),
     };
   }
   return {
@@ -127,5 +142,6 @@ export async function evaluatePolicy(
     rule: -1,
     reason: `no rule matched in the ${policy.kb} policy; default`,
     ...(similarityKnown ? { similarity } : {}),
+    ...(similarTo ? { similarTo } : {}),
   };
 }

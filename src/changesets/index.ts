@@ -6,7 +6,7 @@ export { applyOntologyOps, revertOntologyOps, ontologyConflicts, checkOntologyOp
 export type { OntologyOp, OntologyUndoEntry } from './ontology-edit.js';
 export type { ChangeSetUndo } from './undo.js';
 export { evaluatePolicy, validatePolicy } from './policy.js';
-export type { PolicyContext, PolicyResult } from './policy.js';
+export type { PolicyContext, PolicyResult, SimilarityScore } from './policy.js';
 export { CHANGESET_SOURCES, CHANGESET_KINDS } from './types.js';
 export type {
   ChangeSet,
