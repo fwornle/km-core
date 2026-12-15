@@ -446,6 +446,22 @@ export const RelationResponse = ApiSuccessEnvelope(RelationWireSchema);
 export const RelationsEndpointResponse = ApiSuccessEnvelope(z.array(RelationWireSchema));
 export const StatsResponse = ApiSuccessEnvelope(StatsWireSchema);
 
+// --- Entity history (Dolt plan Step 6) -------------------------------------
+
+/** One commit that changed an entity: GET /entities/:id/history. Mirrors the
+ *  store's `EntityHistoryEntry` (dolt_diff_entities joined to dolt_log). */
+export const EntityHistoryEntrySchema = z.object({
+  /** Dolt commit hash (32 chars, base32 `0-9a-v`). */
+  commit: z.string().regex(/^[0-9a-v]{32}$/),
+  change: z.enum(['added', 'modified', 'removed']),
+  author: z.string(),
+  email: z.string(),
+  /** ISO-8601. */
+  date: z.string(),
+  message: z.string(),
+});
+export const EntityHistoryResponseSchema = ApiSuccessEnvelope(z.array(EntityHistoryEntrySchema));
+
 // ============================================================================
 // §4 — Inferred TS types
 // ============================================================================
@@ -493,3 +509,5 @@ export type GraphConnectivityEndpointResponseT = z.infer<
   typeof GraphConnectivityEndpointResponse
 >;
 export type RcaLookupEndpointResponseT = z.infer<typeof RcaLookupEndpointResponse>;
+export type EntityHistoryEntryWire = z.infer<typeof EntityHistoryEntrySchema>;
+export type EntityHistoryResponseT = z.infer<typeof EntityHistoryResponseSchema>;

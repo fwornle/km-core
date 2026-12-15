@@ -10,6 +10,12 @@
 //     git tags via SnapshotManager.listSnapshots().
 //   - 44-PATTERNS.md §Shared Patterns — `{success:true,data}` envelope.
 //
+// Backend (Dolt plan Step 6): a versioned (Dolt-backed) store gets the
+// Dolt-tag manager — restore moves the running store back in place, so its
+// response carries NO restartRequired/restartCommand. Otherwise `snapshotDir`
+// selects the git-tag manager, whose response is unchanged. With neither,
+// only a GET stub answering [] is registered.
+//
 // Routes registered:
 //   POST   /snapshots                    — create (requires !readOnly)
 //   GET    /snapshots                    — list (always present when enabled)
@@ -32,7 +38,7 @@ export function snapshotRoutes(
 ): RouteDescriptor[] {
   const readOnly = opts.readOnly === true;
   const enableSnapshots = opts.enableSnapshots !== false;
-  if (!enableSnapshots || !opts.snapshotDir) {
+  if (!enableSnapshots || (!store.versioned && !opts.snapshotDir)) {
     // Always register at least GET /snapshots so the canonical 15-endpoint
     // smoke passes registration even when snapshots are unconfigured. The
     // handler returns an empty list.
@@ -47,7 +53,10 @@ export function snapshotRoutes(
     ];
   }
 
-  const snapshotMgr = new SnapshotManager({ exportDir: opts.snapshotDir });
+  const snapshotMgr = store.versioned
+    ? new SnapshotManager({ store })
+    : new SnapshotManager({ exportDir: opts.snapshotDir as string });
+  const dolt = snapshotMgr.backend === 'dolt';
   const restartCommand = opts.restartCommand ?? null;
   const routes: RouteDescriptor[] = [];
 
@@ -96,14 +105,20 @@ export function snapshotRoutes(
           // gives a cleaner 400 (rather than 500-wrapped manager throw).
           res.status(400).json({
             success: false,
-            error:
-              'confirmDestructive:true required in request body (restore is destructive — overwrites the exports directory).',
+            error: dolt
+              ? 'confirmDestructive:true required in request body (restore is destructive — moves the knowledge database back to the snapshot).'
+              : 'confirmDestructive:true required in request body (restore is destructive — overwrites the exports directory).',
           });
           return;
         }
         const result = await snapshotMgr.restoreSnapshot(id, {
           confirmDestructive: true,
         });
+        // Dolt restored the running store in place: nothing to restart.
+        if (dolt) {
+          res.json({ success: true, data: result });
+          return;
+        }
         // S-2 revised: wrap with restartRequired so the operator (or watchdog)
         // can restart the service. Handler does NOT call process.exit.
         res.json({

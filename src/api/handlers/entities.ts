@@ -103,6 +103,26 @@ export function entityRoutes(
     },
   });
 
+  // GET /entities/:id/history — every commit that changed the entity, oldest
+  // first (Dolt plan Step 6). A read, so read-only routers have it too. A
+  // store that is not versioned (LevelDB) answers 501.
+  routes.push({
+    method: 'get',
+    path: '/entities/:id/history',
+    handler: async (req, res) => {
+      const id = req.params?.id as string | undefined;
+      if (!id) {
+        res.status(400).json({ success: false, error: 'id is required' });
+        return;
+      }
+      if (!store.versioned) {
+        res.status(501).json({ success: false, error: 'entity history requires a Dolt-backed store' });
+        return;
+      }
+      res.json({ success: true, data: (await store.entityHistory(id)) ?? [] });
+    },
+  });
+
   // GET /entities/:id — fetch by id. When missing, returns 200 + `data:null`
   // (rather than 404) so the smoke probe can distinguish "route not registered"
   // (express default 404) from "registered, resource missing".

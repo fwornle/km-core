@@ -254,6 +254,10 @@ export type {
 //          (`snapshot/<label>-<ts>`). Restore = `git checkout <tag> --
 //          exportsRel/` + caller wipes LevelDB and restarts (S-2 hard-reset
 //          + S-2 revised: handler wraps with restartRequired:true).
+//          On a versioned (Dolt-backed) store (Dolt plan Step 6) the same
+//          manager uses Dolt tags instead (`{ store }`), restores the running
+//          store in place (no restart), and GET /entities/:id/history lists
+//          the commits that changed an entity.
 //
 // A-4 — Plan 44-05: observation-view adapter (Entity → legacy reshape) for A's
 //        typed views at /api/coding/{observations,digests,insights}.
@@ -269,6 +273,8 @@ export type {
   RouterLike,
   RouteDescriptor,
 } from './api/index.js';
+export { EntityHistoryEntrySchema, EntityHistoryResponseSchema } from './api/contracts.js';
+export type { EntityHistoryEntryWire, EntityHistoryResponseT } from './api/contracts.js';
 export { SnapshotManager } from './snapshots/SnapshotManager.js';
 export type {
   SnapshotEntry,

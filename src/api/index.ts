@@ -51,6 +51,9 @@ export {
   OntologyEntityTypesWireResponse,
   GraphConnectivityEndpointResponse,
   RcaLookupEndpointResponse,
+  // Entity history (Dolt)
+  EntityHistoryEntrySchema,
+  EntityHistoryResponseSchema,
 } from './contracts.js';
 
 export type {
@@ -85,6 +88,8 @@ export type {
   OntologyEntityTypesWireResponseT,
   GraphConnectivityEndpointResponseT,
   RcaLookupEndpointResponseT,
+  EntityHistoryEntryWire,
+  EntityHistoryResponseT,
 } from './contracts.js';
 
 // Phase 44 Plan 06: keystone router factory + framework-agnostic route descriptors.

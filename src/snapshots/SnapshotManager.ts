@@ -21,6 +21,13 @@
 // that env-var (see execGit) — and the matching coding-side hook short-circuits
 // on it (Plan 44-04 Task 2). The two halves of the bypass MUST stay in sync.
 //
+// Two backends (Dolt plan Step 6), one class:
+//   git   `{ exportDir }` — the git-tag backend above, kept byte-for-byte for
+//         OKM, which stays on LevelDB.
+//   dolt  `{ store }` — a versioned (Dolt-backed) GraphKMStore. Snapshots are
+//         Dolt tags with the same `snapshot/<label>-<UTC-ts>` names (D-12), and
+//         restore moves the running store back in place: no restart.
+//
 // No-console-log (CLAUDE.md): diagnostic output goes through process.stderr
 // only on error paths, never on the happy path. Successful git invocations
 // run under `stdio: 'pipe'` so git's chatter ("Switched to ...", etc.) does
@@ -29,6 +36,7 @@
 import { execSync } from 'node:child_process';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
+import type { GraphKMStore } from '../store/GraphKMStore.js';
 
 export interface SnapshotEntry {
   /** Canonical S-4 ID: `snapshot/<label>-<UTC-ts-with-colons-replaced>`. */
@@ -45,10 +53,21 @@ export interface SnapshotEntry {
   domains_present: string[];
 }
 
-export interface SnapshotManagerOptions {
-  /** Absolute path to the exports directory tracked under git. */
-  exportDir: string;
-}
+/**
+ * `{ exportDir }` selects the git-tag backend; `{ store }` the Dolt-tag
+ * backend, which needs `store.versioned`.
+ */
+export type SnapshotManagerOptions =
+  | {
+      /** Absolute path to the exports directory tracked under git. */
+      exportDir: string;
+      store?: never;
+    }
+  | {
+      /** A versioned (Dolt-backed) store; snapshots are its Dolt tags. */
+      store: GraphKMStore;
+      exportDir?: never;
+    };
 
 interface GitEnv {
   gitDir: string;
@@ -75,7 +94,34 @@ export const SNAPSHOT_ID_REGEX = /^snapshot\/[a-zA-Z0-9._-]+-\d{4}-\d{2}-\d{2}T[
 export const LABEL_REGEX = /^[a-zA-Z0-9._-]+$/;
 
 export class SnapshotManager {
-  constructor(private readonly opts: SnapshotManagerOptions) {}
+  private readonly exportDir: string | null;
+  private readonly store: GraphKMStore | null;
+
+  constructor(opts: SnapshotManagerOptions) {
+    if (opts.store) {
+      if (!opts.store.versioned) {
+        throw new Error('SnapshotManager: { store } needs a versioned (Dolt-backed) store; pass { exportDir } for git snapshots');
+      }
+      this.store = opts.store;
+      this.exportDir = null;
+    } else {
+      if (typeof opts.exportDir !== 'string' || opts.exportDir === '') {
+        throw new Error('SnapshotManager: pass { exportDir } (git) or { store } (Dolt)');
+      }
+      this.exportDir = opts.exportDir;
+      this.store = null;
+    }
+  }
+
+  /** Which backend holds the snapshots. */
+  get backend(): 'git' | 'dolt' {
+    return this.store ? 'dolt' : 'git';
+  }
+
+  /** The export dir of the git backend (only called on that branch). */
+  private get gitExportDir(): string {
+    return this.exportDir as string;
+  }
 
   /**
    * Walks up from `exportDir` to find the enclosing `.git` directory (plain
@@ -87,7 +133,7 @@ export class SnapshotManager {
    * uses the same shape.
    */
   private getGitEnv(): GitEnv {
-    let dir = path.resolve(this.opts.exportDir, '..');
+    let dir = path.resolve(this.gitExportDir, '..');
     for (let i = 0; i < 10; i++) {
       const dotGit = path.join(dir, '.git');
       if (existsSync(dotGit)) {
@@ -107,14 +153,14 @@ export class SnapshotManager {
         return {
           gitDir,
           workTree: dir,
-          exportsRel: path.relative(dir, this.opts.exportDir),
+          exportsRel: path.relative(dir, this.gitExportDir),
         };
       }
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
-    throw new Error(`No .git found walking up from ${this.opts.exportDir}`);
+    throw new Error(`No .git found walking up from ${this.gitExportDir}`);
   }
 
   /**
@@ -165,9 +211,10 @@ export class SnapshotManager {
         `Invalid label: must match ${LABEL_REGEX.source} (got ${JSON.stringify(label)})`,
       );
     }
-    const env = this.getGitEnv();
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const tagName = `snapshot/${label}-${ts}`;
+    if (this.store) return this.createDoltSnapshot(this.store, label, ts, tagName);
+    const env = this.getGitEnv();
     const commitMsg = `chore(snapshot): ${label}`;
 
     // Stage the entire exports dir (S-1 whole-dir atomic) and commit it when
@@ -201,6 +248,15 @@ export class SnapshotManager {
    * then fetch per-tag metadata via `git log` + `ls-tree`.
    */
   async listSnapshots(): Promise<SnapshotEntry[]> {
+    if (this.store) {
+      return (await this.store.listSnapshotTags('snapshot/')).map((t) => ({
+        id: t.name,
+        ...SnapshotManager.parseTag(t.name),
+        commit_sha: t.commit,
+        message: t.message,
+        domains_present: [],
+      }));
+    }
     const env = this.getGitEnv();
     const tagsOut = this.execGit(`tag -l 'snapshot/*' --sort=-creatordate`, env);
     if (!tagsOut) return [];
@@ -217,9 +273,7 @@ export class SnapshotManager {
       // Parse `snapshot/<label>-<UTC-ts>` back into its parts. The label
       // itself may contain `-`, so we anchor on the date prefix `YYYY-MM-DD`
       // that follows the final label segment.
-      const m = tag.match(/^snapshot\/(.+?)-(\d{4}-\d{2}-\d{2}T.+)$/);
-      const label = m?.[1] ?? tag;
-      const timestamp = m?.[2] ?? '';
+      const { label, timestamp } = SnapshotManager.parseTag(tag);
       const domains = this.computeDomainsPresent(tag, env);
 
       return {
@@ -253,7 +307,9 @@ export class SnapshotManager {
     if (!opts || opts.confirmDestructive !== true) {
       throw new Error(
         'restoreSnapshot requires confirmDestructive:true ' +
-          '(restore is destructive — overwrites the exports directory).',
+          (this.store
+            ? '(restore is destructive — moves the knowledge database back to the snapshot).'
+            : '(restore is destructive — overwrites the exports directory).'),
       );
     }
     if (!SNAPSHOT_ID_REGEX.test(snapshotId)) {
@@ -261,6 +317,13 @@ export class SnapshotManager {
         `Invalid snapshot id format: ${JSON.stringify(snapshotId)} ` +
           `(expected ${SNAPSHOT_ID_REGEX.source})`,
       );
+    }
+    if (this.store) {
+      const tag = (await this.store.listSnapshotTags('snapshot/')).find((t) => t.name === snapshotId);
+      if (!tag) throw new Error(`Snapshot not found: ${JSON.stringify(snapshotId)}`);
+      const r = await this.store.restoreToTag(snapshotId);
+      if (!r.restored) throw new Error(`restore of ${snapshotId} failed: ${r.reason ?? 'unknown'}`);
+      return { restored: true, id: snapshotId, commit_sha: tag.commit };
     }
     const env = this.getGitEnv();
     const commitSha = this.execGit(
@@ -274,6 +337,26 @@ export class SnapshotManager {
       env,
     );
     return { restored: true, id: snapshotId, commit_sha: commitSha };
+  }
+
+  /**
+   * Dolt branch of createSnapshot: commit what is pending (a read-only store
+   * tags HEAD as it is), then tag HEAD. `domains_present` is empty — Dolt
+   * snapshots the whole database, not per-domain files.
+   */
+  private async createDoltSnapshot(store: GraphKMStore, label: string, ts: string, tagName: string): Promise<SnapshotEntry> {
+    const message = `snapshot: ${label}`;
+    if (!store.readOnly) await store.commitVersion(message);
+    const tag = await store.createSnapshotTag(tagName, message);
+    if (!tag) throw new Error('SnapshotManager: the store is not versioned');
+    return { id: tagName, label, timestamp: ts, commit_sha: tag.commit, message, domains_present: [] };
+  }
+
+  /** Split `snapshot/<label>-<UTC-ts>` into its parts. The label may contain
+   *  `-`, so anchor on the date prefix `YYYY-MM-DD` that follows it. */
+  private static parseTag(tag: string): { label: string; timestamp: string } {
+    const m = tag.match(/^snapshot\/(.+?)-(\d{4}-\d{2}-\d{2}T.+)$/);
+    return { label: m?.[1] ?? tag, timestamp: m?.[2] ?? '' };
   }
 
   /**

@@ -49,8 +49,9 @@ export interface KmCoreRouterOptions {
    *  factory falls back to `store.ontology` (the registry constructed at
    *  GraphKMStore-construction time via `ontologyDir`). */
   ontologyRegistry?: OntologyRegistry;
-  /** Absolute path to the exports directory tracked under git — required to
-   *  enable the /snapshots/* mutating routes (POST/restore). Without it only
+  /** Absolute path to the exports directory tracked under git — enables the
+   *  git-tag /snapshots/* routes on a store that is NOT versioned. A versioned
+   *  (Dolt-backed) store uses Dolt tags and ignores this. With neither, only
    *  GET /snapshots is registered (and returns []). */
   snapshotDir?: string;
   /** When false, skip the snapshot router entirely (only GET /snapshots stays
@@ -61,8 +62,9 @@ export interface KmCoreRouterOptions {
    *  not a write) remain. Mirrors OKM's readOnly mount mode for the VOKB
    *  viewer's read-only consumers. */
   readOnly?: boolean;
-  /** Optional human-readable restart command for the snapshot restore response
-   *  envelope (CONTEXT S-2 revised). When omitted, restartCommand is null in
+  /** Optional human-readable restart command for the git snapshot restore
+   *  response envelope (CONTEXT S-2 revised). A Dolt restore needs no restart
+   *  and its response carries neither field. When omitted, restartCommand is null in
    *  the response and the operator/watchdog uses their system default. */
   restartCommand?: string;
   /** Phase 45 Plan 04: directory containing per-system display overlay files
@@ -134,6 +136,7 @@ export interface RouteDescriptor {
  * Routes (per 44-RESEARCH §Example 2):
  *   GET    /entities                       — list (Pitfall 3 OR-check filter)
  *   GET    /entities/:id                   — fetch by id
+ *   GET    /entities/:id/history           — commits that changed it (501 unless Dolt-backed)
  *   POST   /entities                       — create (omitted when readOnly)
  *   PUT    /entities/:id                   — update (omitted when readOnly)
  *   DELETE /entities/:id                   — delete (omitted when readOnly)
@@ -151,6 +154,9 @@ export interface RouteDescriptor {
  *   GET    /snapshots                      — list (always registered)
  *   POST   /snapshots                      — create (omitted when readOnly OR snapshots disabled)
  *   POST   /snapshots/:id/restore          — restore (omitted when readOnly OR snapshots disabled)
+ *
+ * Snapshots are Dolt tags restored in place on a versioned (Dolt-backed)
+ * store, else git tags over `snapshotDir` (restore answers restartRequired).
  *
  * Plus DELETE /relations/:key when not readOnly.
  *
