@@ -61,11 +61,18 @@
 //     then persists the final snapshot to LevelDB before closing.
 
 import { MultiDirectedGraph } from 'graphology';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { EventEmitter } from 'node:events';
 import { mintEntityId } from '../ids/mint.js';
 import { parseEntityId } from '../ids/parse.js';
 import { PersistenceManager } from './persistence.js';
-import type { RecordStore } from './persistence.js';
+import type { PersistenceBackend, RecordStore } from './persistence.js';
+import {
+  DoltPersistence,
+  type DoltChanges,
+  type DoltStoreOptions,
+  type RelationTriple,
+} from './dolt-persistence.js';
 import { Exporter } from './exporter.js';
 import { type ExportLayout, TOMBSTONE_META_KEYS } from './layout.js';
 import {
@@ -98,8 +105,13 @@ import type { BatchOp, FilterObject, PutEntityOpts } from './types.js';
  * resolves against process.cwd implicitly.
  */
 export interface GraphKMStoreOptions {
-  /** LevelDB directory (created if absent). */
-  dbPath: string;
+  /** LevelDB directory (created if absent). Pass exactly one of `dbPath`
+   *  and `dolt`. */
+  dbPath?: string;
+  /** Dolt database the store persists to, row by row (dolt-persistence.ts).
+   *  Pass exactly one of `dbPath` and `dolt`. The caller resolves the
+   *  connection; km-core never reads environment variables. */
+  dolt?: DoltStoreOptions;
   /** Per-domain JSON export directory (created if absent). */
   exportDir: string;
   /** Debounce window for the auto-exporter in ms. Default 5000 (D-22).
@@ -129,7 +141,8 @@ export interface GraphKMStoreOptions {
    *  (re-throws) instead of skip+warn. Default false (atomic-build per
    *  D-29). Forwarded to `OntologyRegistry({ strict })`. */
   ontologyStrict?: boolean;
-  /** Whether `close()` writes the in-memory snapshot back to LevelDB.
+  /** Whether `close()` writes the in-memory snapshot back to LevelDB
+   *  (no effect on a Dolt store, where every write is already durable).
    *  Default `true` — every existing consumer keeps its current
    *  behavior.
    *
@@ -154,6 +167,22 @@ export interface GraphKMStoreOptions {
   tombstoneTtlDays?: number;
 }
 
+/** Thrown by every mutation of a store opened read-only. */
+export class StoreReadOnlyError extends Error {
+  constructor(op: string) {
+    super(`GraphKMStore: ${op} refused — the store is opened read-only`);
+    this.name = 'StoreReadOnlyError';
+  }
+}
+
+/** What one outermost write touched (decision D-10c). The Dolt rows of
+ *  every touched key are rewritten from the graph's state after the write. */
+interface WriteJournal {
+  entities: Set<string>;
+  relations: Map<string, RelationTriple>;
+  tombstones: Map<string, { kind: 'entity' | 'relation'; key: string }>;
+}
+
 /** What `reloadSources()` changed in the live graph. */
 export interface ReloadStats extends MergeStats {
   added: number;
@@ -175,7 +204,10 @@ export interface ReloadStats extends MergeStats {
  */
 export class GraphKMStore extends EventEmitter {
   private graph: MultiDirectedGraph<Entity, Relation>;
-  private persistence: PersistenceManager;
+  private persistence: PersistenceBackend;
+  /** The Dolt backend, or null on LevelDB. */
+  private readonly dolt: DoltPersistence | null;
+  private readonly journal = new AsyncLocalStorage<WriteJournal>();
   private exporter: Exporter;
   private validator: OntologyValidator;
   private readonly registry: OntologyRegistry | undefined;
@@ -188,10 +220,23 @@ export class GraphKMStore extends EventEmitter {
     this.persistOnClose = opts.persistOnClose ?? true;
     this.tombstoneTtlMs = (opts.tombstoneTtlDays ?? 90) * 86_400_000;
     this.graph = new MultiDirectedGraph<Entity, Relation>();
-    this.persistence = new PersistenceManager(opts.dbPath, opts.exportDir, {
-      domains: opts.domains,
-      layout: opts.layout,
-    });
+    const hasDb = typeof opts.dbPath === 'string' && opts.dbPath !== '';
+    if (hasDb === (opts.dolt !== undefined && opts.dolt !== null)) {
+      throw new Error('GraphKMStore: pass exactly one of dbPath (LevelDB) or dolt (Dolt)');
+    }
+    if (opts.dolt) {
+      this.dolt = new DoltPersistence(opts.dolt, opts.exportDir, {
+        domains: opts.domains,
+        layout: opts.layout,
+      });
+      this.persistence = this.dolt;
+    } else {
+      this.dolt = null;
+      this.persistence = new PersistenceManager(opts.dbPath!, opts.exportDir, {
+        domains: opts.domains,
+        layout: opts.layout,
+      });
+    }
     this.exporter = new Exporter({
       exportDir: opts.exportDir,
       domains: opts.domains,
@@ -257,6 +302,106 @@ export class GraphKMStore extends EventEmitter {
     return this.persistence;
   }
 
+  /** Which durable store backs this graph. */
+  get backend(): 'leveldb' | 'dolt' {
+    return this.dolt ? 'dolt' : 'leveldb';
+  }
+
+  /** True when every mutation throws `StoreReadOnlyError` (a Dolt store
+   *  opened with `readOnly`). */
+  get readOnly(): boolean {
+    return this.dolt?.readOnly === true;
+  }
+
+  private assertWritable(op: string): void {
+    if (this.readOnly) throw new StoreReadOnlyError(op);
+  }
+
+  // ------------------------------------------------------------------
+  // Write-through (Dolt). One OUTERMOST write call = one SQL transaction
+  // (D-10c): mutations record what they touch in the active journal; a
+  // nested call (batch → putEntity, supersession → batch/addRelation) joins
+  // the outer journal. AsyncLocalStorage, not a depth counter, so two
+  // concurrent independent calls stay two transactions. With LevelDB every
+  // helper here is a no-op.
+  // ------------------------------------------------------------------
+
+  private async writeScope<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.dolt || this.journal.getStore()) return fn();
+    const j: WriteJournal = { entities: new Set(), relations: new Map(), tombstones: new Map() };
+    try {
+      const out = await this.journal.run(j, fn);
+      const changes = this.changesFor(j);
+      if (changes) await this.dolt.applyChanges(changes);
+      return out;
+    } catch (err) {
+      // Memory may hold half a write that never reached Dolt: reload it.
+      // A call that failed before touching anything (a validation throw)
+      // changed nothing, so it needs no reload.
+      if (j.entities.size + j.relations.size + j.tombstones.size === 0) throw err;
+      await this.reloadFromDolt().catch((e: unknown) => {
+        process.stderr.write(`[km-core/store] reload after a failed write failed: ${e instanceof Error ? e.message : String(e)}\n`);
+      });
+      throw err;
+    }
+  }
+
+  private touchEntity(id: string): void {
+    this.journal.getStore()?.entities.add(String(id));
+  }
+
+  private touchRelation(from: string, type: string, to: string): void {
+    const j = this.journal.getStore();
+    if (j) j.relations.set(relationKey(String(from), String(type), String(to)), { from: String(from), type: String(type), to: String(to) });
+  }
+
+  private touchTombstone(kind: 'entities' | 'relations', key: string): void {
+    const j = this.journal.getStore();
+    if (!j) return;
+    const k = kind === 'entities' ? 'entity' : 'relation';
+    j.tombstones.set(`${k}\u0000${key}`, { kind: k, key });
+  }
+
+  /** The rows a journal touched, read from the CURRENT graph: present →
+   *  upsert, absent → delete. Null when nothing was touched. */
+  private changesFor(j: WriteJournal): DoltChanges | null {
+    if (j.entities.size + j.relations.size + j.tombstones.size === 0) return null;
+    const c: Required<DoltChanges> = {
+      upsertEntities: [], deleteEntities: [], upsertRelations: [], deleteRelations: [],
+      upsertTombstones: [], deleteTombstones: [],
+    };
+    for (const id of j.entities) {
+      if (this.graph.hasNode(id)) c.upsertEntities.push({ key: id, attributes: this.graph.getNodeAttributes(id) as Entity });
+      else c.deleteEntities.push(id);
+    }
+    for (const t of j.relations.values()) {
+      let attrs: Relation | undefined;
+      if (this.graph.hasNode(t.from) && this.graph.hasNode(t.to)) {
+        const k = this.graph.edges(t.from, t.to).find((e) => String((this.graph.getEdgeAttributes(e) as Relation).type) === t.type);
+        if (k !== undefined) attrs = this.graph.getEdgeAttributes(k) as Relation;
+      }
+      if (attrs) c.upsertRelations.push({ ...t, attributes: attrs });
+      else c.deleteRelations.push(t);
+    }
+    const stones = this.tombstones();
+    for (const { kind, key } of j.tombstones.values()) {
+      const tomb = (kind === 'entity' ? stones.entities : stones.relations)[key];
+      if (tomb) c.upsertTombstones.push({ kind, key, tombstone: tomb });
+      else c.deleteTombstones.push({ kind, key });
+    }
+    return c;
+  }
+
+  /** Replace the in-memory graph with what Dolt holds. */
+  private async reloadFromDolt(): Promise<void> {
+    if (!this.dolt) return;
+    const g = await this.dolt.readGraph();
+    this.graph.clear();
+    this.graph.replaceAttributes({});
+    this.tolerantImport(g);
+    this.setTombstones(tombstonesOf(g));
+  }
+
   /**
    * Hydrate the in-memory graph from durable storage. LevelDB FIRST
    * (cache hot-path), fall back to per-domain JSON exports if LevelDB
@@ -272,7 +417,16 @@ export class GraphKMStore extends EventEmitter {
       // then edges with graceful skipping (matches OKM's
       // graph-store.ts:336-365 pattern).
       this.tolerantImport(hydrated);
-      this.setTombstones(pruneTombstones(tombstonesOf(hydrated), this.tombstoneTtlMs));
+      const all = tombstonesOf(hydrated);
+      const kept = pruneTombstones(all, this.tombstoneTtlMs);
+      this.setTombstones(kept);
+      // Dolt holds what hydrate imported; drop the pruned tombstones there too.
+      if (this.dolt && !this.dolt.readOnly) {
+        const deleteTombstones: NonNullable<DoltChanges['deleteTombstones']> = [];
+        for (const k of Object.keys(all.entities)) if (!(k in kept.entities)) deleteTombstones.push({ kind: 'entity', key: k });
+        for (const k of Object.keys(all.relations)) if (!(k in kept.relations)) deleteTombstones.push({ kind: 'relation', key: k });
+        if (deleteTombstones.length > 0) await this.dolt.applyChanges({ deleteTombstones });
+      }
     }
     this.exporter.setDangling(this.persistence.lastReport?.dangling ?? new Map());
     if (this.persistence.lastReport?.read) this.exporter.noteRead(this.persistence.lastReport.read);
@@ -287,6 +441,7 @@ export class GraphKMStore extends EventEmitter {
    * changed and emits `store:reloaded` with the stats.
    */
   async reloadSources(): Promise<ReloadStats> {
+    this.assertWritable('reloadSources');
     if (!this.initialized) await this.open();
     const live = this.graph.export() as SerializedGraph;
     const before = new Set(this.graph.nodes());
@@ -307,6 +462,7 @@ export class GraphKMStore extends EventEmitter {
       this.tolerantImport(merged);
       this.setTombstones(pruneTombstones(tombstonesOf(merged), this.tombstoneTtlMs));
     }
+    if (this.dolt && merged !== null) await this.dolt.syncGraph(this.graph.export() as SerializedGraph);
     // Even when the graph did not change, a source file may be BEHIND it
     // (the live copy of an entity was newer); the export brings it level.
     // Unchanged files are not rewritten, so this is cheap.
@@ -335,6 +491,7 @@ export class GraphKMStore extends EventEmitter {
     const t = this.tombstones();
     t[kind][key] = { at: new Date().toISOString(), meta: this.tombstoneMeta(metaOf) };
     this.setTombstones(t);
+    this.touchTombstone(kind, key);
   }
 
   /**
@@ -392,10 +549,12 @@ export class GraphKMStore extends EventEmitter {
    * authoritative shape.
    */
   async restore(serialized: SerializedGraph): Promise<void> {
+    this.assertWritable('restore');
     if (!this.initialized) {
       await this.open();
     }
     this.tolerantImport(serialized);
+    if (this.dolt) await this.dolt.syncGraph(this.graph.export() as SerializedGraph);
   }
 
   /**
@@ -450,6 +609,14 @@ export class GraphKMStore extends EventEmitter {
    * See WR-01 in `.planning/phases/39-entity-data-model/39-REVIEW.md`.
    */
   async putEntity(
+    e: Partial<Entity> & { name: string; entityType: string },
+    opts?: PutEntityOpts,
+  ): Promise<EntityId> {
+    this.assertWritable('putEntity');
+    return this.writeScope(() => this.putEntityInScope(e, opts));
+  }
+
+  private async putEntityInScope(
     e: Partial<Entity> & { name: string; entityType: string },
     opts?: PutEntityOpts,
   ): Promise<EntityId> {
@@ -646,6 +813,7 @@ export class GraphKMStore extends EventEmitter {
     // Graphology merge (C analog graph-store.ts:71 — but plain UUID
     // nodeId per Delta 3, NOT layer-prefixed).
     this.graph.mergeNode(id, entity);
+    this.touchEntity(id);
 
     // emit + schedule export (D-16 + D-22).
     this.emit('entity:put', { entity });
@@ -680,12 +848,20 @@ export class GraphKMStore extends EventEmitter {
    * if no such node existed. Emits `entity:delete` with `{ id }`.
    */
   async deleteEntity(id: EntityId): Promise<boolean> {
-    if (!this.graph.hasNode(id)) return false;
-    this.markDeleted('entities', id, id);
-    this.graph.dropNode(id);
-    this.emit('entity:delete', { id });
-    this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
-    return true;
+    this.assertWritable('deleteEntity');
+    return this.writeScope(async () => {
+      if (!this.graph.hasNode(id)) return false;
+      // D-08: the incident relations go with it, before the entity.
+      this.graph.forEachEdge(id, (_k, attrs, src, tgt) => {
+        this.touchRelation(src, String((attrs as Relation).type), tgt);
+      });
+      this.markDeleted('entities', id, id);
+      this.touchEntity(id);
+      this.graph.dropNode(id);
+      this.emit('entity:delete', { id });
+      this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
+      return true;
+    });
   }
 
   /**
@@ -1017,6 +1193,14 @@ export class GraphKMStore extends EventEmitter {
     r: Relation & { key?: string },
     opts: { allowSelfReference?: boolean; allowDuplicate?: boolean } = {},
   ): Promise<void> {
+    this.assertWritable('addRelation');
+    return this.writeScope(() => this.addRelationInScope(r, opts));
+  }
+
+  private async addRelationInScope(
+    r: Relation & { key?: string },
+    opts: { allowSelfReference?: boolean; allowDuplicate?: boolean },
+  ): Promise<void> {
     if (!this.graph.hasNode(r.from)) {
       throw new Error(`Source node not found: ${String(r.from)}`);
     }
@@ -1061,6 +1245,7 @@ export class GraphKMStore extends EventEmitter {
       if (t.relations[rk]) {
         delete t.relations[rk];
         this.setTombstones(t);
+        this.touchTombstone('relations', rk);
         r = { ...r, metadata: { ...(r.metadata ?? {}), updatedAt: new Date().toISOString() } };
       }
     }
@@ -1123,6 +1308,7 @@ export class GraphKMStore extends EventEmitter {
           ...prev,
           metadata: merged,
         } as Relation);
+        this.touchRelation(String(r.from), r.type, String(r.to));
         // Emitted even though no edge was created: before this guard a
         // duplicate write DID emit it, and the edge is present either way.
         // Keeping the event keeps the exporter (its only consumer) scheduling
@@ -1142,6 +1328,7 @@ export class GraphKMStore extends EventEmitter {
     } else {
       this.graph.addEdge(r.from, r.to, r);
     }
+    this.touchRelation(String(r.from), r.type, String(r.to));
     this.emit('relation:added', { relation: r });
     this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
   }
@@ -1166,13 +1353,19 @@ export class GraphKMStore extends EventEmitter {
    * Emits `relation:removed` and schedules the export, matching `addRelation`.
    */
   async removeRelationByKey(key: string): Promise<boolean> {
-    if (!this.graph.hasEdge(key)) return false;
-    const r = this.graph.getEdgeAttributes(key) as Relation;
-    this.markDeleted('relations', relationKey(this.graph.source(key), r.type, this.graph.target(key)), this.graph.source(key));
-    this.graph.dropEdge(key);
-    this.emit('relation:removed', { relation: r });
-    this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
-    return true;
+    this.assertWritable('removeRelationByKey');
+    return this.writeScope(async () => {
+      if (!this.graph.hasEdge(key)) return false;
+      const r = this.graph.getEdgeAttributes(key) as Relation;
+      const src = this.graph.source(key);
+      const tgt = this.graph.target(key);
+      this.markDeleted('relations', relationKey(src, r.type, tgt), src);
+      this.touchRelation(src, r.type, tgt);
+      this.graph.dropEdge(key);
+      this.emit('relation:removed', { relation: r });
+      this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
+      return true;
+    });
   }
 
   /**
@@ -1320,6 +1513,11 @@ export class GraphKMStore extends EventEmitter {
    * test asserts this exact contract).
    */
   async batch(ops: BatchOp[]): Promise<void> {
+    this.assertWritable('batch');
+    return this.writeScope(() => this.batchInScope(ops));
+  }
+
+  private async batchInScope(ops: BatchOp[]): Promise<void> {
     // Phase 1: validate ALL ops. Any throw bubbles BEFORE any mutation.
     for (const op of ops) {
       if (op.type === 'putEntity') {
@@ -1408,6 +1606,7 @@ export class GraphKMStore extends EventEmitter {
             r.type === op.relation.type
           ) {
             this.markDeleted('relations', relationKey(String(r.from), r.type, String(r.to)), String(r.from));
+            this.touchRelation(this.graph.source(edgeId), r.type, this.graph.target(edgeId));
             this.graph.dropEdge(edgeId);
             this.emit('relation:removed', { relation: r });
             break;
@@ -1486,14 +1685,18 @@ export class GraphKMStore extends EventEmitter {
     nodeId: EntityId,
     attributes: Partial<Entity>,
   ): Promise<void> {
-    if (!this.graph.hasNode(nodeId)) {
-      throw new Error(`Node ${String(nodeId)} not found in graph`);
-    }
-    this.graph.mergeNodeAttributes(nodeId, attributes);
-    this.emit('entity:put', {
-      entity: this.graph.getNodeAttributes(nodeId) as Entity,
+    this.assertWritable('mergeAttributes');
+    return this.writeScope(async () => {
+      if (!this.graph.hasNode(nodeId)) {
+        throw new Error(`Node ${String(nodeId)} not found in graph`);
+      }
+      this.graph.mergeNodeAttributes(nodeId, attributes);
+      this.touchEntity(nodeId);
+      this.emit('entity:put', {
+        entity: this.graph.getNodeAttributes(nodeId) as Entity,
+      });
+      this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
     });
-    this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
   }
 
   /**
