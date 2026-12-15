@@ -68,10 +68,14 @@ import { parseEntityId } from '../ids/parse.js';
 import { PersistenceManager } from './persistence.js';
 import type { PersistenceBackend, RecordStore } from './persistence.js';
 import {
+  DOLT_HASH_RE,
   DoltPersistence,
   type DoltChanges,
   type DoltStoreOptions,
+  type EntityHistoryEntry,
   type RelationTriple,
+  type SyncStats,
+  type TagInfo,
 } from './dolt-persistence.js';
 import { Exporter } from './exporter.js';
 import { type ExportLayout, TOMBSTONE_META_KEYS } from './layout.js';
@@ -183,6 +187,43 @@ interface WriteJournal {
   tombstones: Map<string, { kind: 'entity' | 'relation'; key: string }>;
 }
 
+/** Result of `commitVersion`. */
+export interface VersionCommit {
+  committed: boolean;
+  /** HEAD after the commit. */
+  commit?: string;
+  /** Set when the store is not versioned (LevelDB). */
+  reason?: 'not-versioned';
+}
+
+/** Result of `restoreToTag`. */
+export interface TagRestore {
+  restored: boolean;
+  commit?: string;
+  reason?: 'not-versioned';
+}
+
+/** What a revert may touch: the changeset's own entities and relations. */
+export interface RevertScope {
+  entities: Iterable<string>;
+  relations: Iterable<RelationTriple>;
+}
+
+/** Result of `revertCommit`. */
+export interface CommitRevert {
+  status: 'reverted' | 'outside-scope' | 'conflict' | 'not-versioned';
+  /** The revert commit (status `reverted`). */
+  commit?: string;
+  reason?: string;
+}
+
+/** Emitted as `store:reloaded` when the graph is reloaded from Dolt. */
+export interface DoltReloadEvent {
+  reason: 'coherence' | 'restore' | 'revert';
+  nodes: number;
+  edges: number;
+}
+
 /** What `reloadSources()` changed in the live graph. */
 export interface ReloadStats extends MergeStats {
   added: number;
@@ -208,6 +249,21 @@ export class GraphKMStore extends EventEmitter {
   /** The Dolt backend, or null on LevelDB. */
   private readonly dolt: DoltPersistence | null;
   private readonly journal = new AsyncLocalStorage<WriteJournal>();
+  // Versioning (Dolt): writes outside a changeset are committed in debounced
+  // batches (D-11).
+  private readonly commitDebounceMs: number;
+  private commitTimer: NodeJS.Timeout | null = null;
+  private pendingWrites = 0;
+  private readonly inFlight = new Set<Promise<unknown>>();
+  // Coherence (D-13): Dolt is the shared truth, this graph a cache.
+  private readonly coherenceMs: number;
+  private lastSeenHash: string | null = null;
+  private lastCheckAt = 0;
+  private lastFullReloadAt = 0;
+  private stale = false;
+  private freshening: Promise<void> | null = null;
+  /** Full reloads from Dolt so far (coherence, restore, revert, backstop). */
+  reloadCount = 0;
   private exporter: Exporter;
   private validator: OntologyValidator;
   private readonly registry: OntologyRegistry | undefined;
@@ -224,6 +280,8 @@ export class GraphKMStore extends EventEmitter {
     if (hasDb === (opts.dolt !== undefined && opts.dolt !== null)) {
       throw new Error('GraphKMStore: pass exactly one of dbPath (LevelDB) or dolt (Dolt)');
     }
+    this.commitDebounceMs = opts.dolt?.commitDebounceMs ?? 5000;
+    this.coherenceMs = opts.dolt?.coherenceMs ?? 1000;
     if (opts.dolt) {
       this.dolt = new DoltPersistence(opts.dolt, opts.exportDir, {
         domains: opts.domains,
@@ -328,22 +386,124 @@ export class GraphKMStore extends EventEmitter {
 
   private async writeScope<T>(fn: () => Promise<T>): Promise<T> {
     if (!this.dolt || this.journal.getStore()) return fn();
+    const dolt = this.dolt;
+    await this.ensureFresh();
     const j: WriteJournal = { entities: new Set(), relations: new Map(), tombstones: new Map() };
+    const run = (async () => {
+      try {
+        const out = await this.journal.run(j, fn);
+        const changes = this.changesFor(j);
+        if (changes) {
+          const h = await dolt.applyChanges(changes);
+          this.adoptHash(h.before, h.after);
+          await this.noteWrite();
+        }
+        return out;
+      } catch (err) {
+        // Memory may hold half a write that never reached Dolt: reload it.
+        // A call that failed before touching anything (a validation throw)
+        // changed nothing, so it needs no reload.
+        if (j.entities.size + j.relations.size + j.tombstones.size === 0) throw err;
+        await this.reloadFromDolt().catch((e: unknown) => {
+          process.stderr.write(`[km-core/store] reload after a failed write failed: ${e instanceof Error ? e.message : String(e)}\n`);
+        });
+        throw err;
+      }
+    })();
+    this.inFlight.add(run);
     try {
-      const out = await this.journal.run(j, fn);
-      const changes = this.changesFor(j);
-      if (changes) await this.dolt.applyChanges(changes);
-      return out;
-    } catch (err) {
-      // Memory may hold half a write that never reached Dolt: reload it.
-      // A call that failed before touching anything (a validation throw)
-      // changed nothing, so it needs no reload.
-      if (j.entities.size + j.relations.size + j.tombstones.size === 0) throw err;
-      await this.reloadFromDolt().catch((e: unknown) => {
-        process.stderr.write(`[km-core/store] reload after a failed write failed: ${e instanceof Error ? e.message : String(e)}\n`);
-      });
-      throw err;
+      return await run;
+    } finally {
+      this.inFlight.delete(run);
     }
+  }
+
+  /** D-13: own writes move the hash without making the cache stale. */
+  private adoptHash(before: string, after: string): void {
+    if (this.lastSeenHash === null || before === this.lastSeenHash) this.lastSeenHash = after;
+    else this.stale = true;
+  }
+
+  /** Count a write toward the next debounced commit (D-11). */
+  private async noteWrite(): Promise<void> {
+    if (!this.dolt || this.dolt.readOnly) return;
+    this.pendingWrites++;
+    if (this.commitDebounceMs <= 0) {
+      await this.commitPending();
+      return;
+    }
+    if (this.commitTimer) return;
+    this.commitTimer = setTimeout(() => {
+      this.commitTimer = null;
+      this.commitPending().catch((err: unknown) => {
+        process.stderr.write(`[km-core/store] debounced commit failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      });
+    }, this.commitDebounceMs);
+    this.commitTimer.unref();
+  }
+
+  private cancelCommitTimer(): void {
+    if (this.commitTimer) clearTimeout(this.commitTimer);
+    this.commitTimer = null;
+  }
+
+  /** Commit the writes counted since the last commit, if any. */
+  private async commitPending(): Promise<void> {
+    if (!this.dolt || this.dolt.readOnly || this.pendingWrites === 0) return;
+    this.cancelCommitTimer();
+    const n = this.pendingWrites;
+    this.pendingWrites = 0;
+    const r = await this.dolt.commit(`km-core: ${n} write(s)`);
+    this.adoptHash(r.before, r.after);
+  }
+
+  /** Wait until no outermost write is in flight. */
+  private async settle(): Promise<void> {
+    while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight]);
+  }
+
+  // ------------------------------------------------------------------
+  // Coherence (D-13). Dolt is the shared source of truth and this graph is
+  // a cache: before reads and outermost writes, at most every coherenceMs,
+  // compare the database hash with the last one seen and reload on a
+  // difference; a full reload also runs as a 60 s backstop.
+  // ------------------------------------------------------------------
+
+  private static readonly BACKSTOP_MS = 60_000;
+
+  private ensureFresh(force = false): Promise<void> {
+    const dolt = this.dolt;
+    if (!dolt || !this.initialized || this.journal.getStore()) return Promise.resolve();
+    const now = Date.now();
+    const backstop = now - this.lastFullReloadAt >= GraphKMStore.BACKSTOP_MS;
+    if (!force && !this.stale && !backstop && now - this.lastCheckAt < this.coherenceMs) return Promise.resolve();
+    if (this.freshening) return this.freshening;
+    this.freshening = (async () => {
+      try {
+        this.lastCheckAt = Date.now();
+        const h = await dolt.dbHash();
+        const changed = this.stale || h !== this.lastSeenHash;
+        if (!changed && !backstop) return;
+        if (this.inFlight.size > 0) {
+          // Never reload under an in-flight write: try again on the next read.
+          if (changed) this.stale = true;
+          return;
+        }
+        await this.reloadFromDolt();
+        if (changed) {
+          this.emit('store:reloaded', { reason: 'coherence', nodes: this.graph.order, edges: this.graph.size } satisfies DoltReloadEvent);
+          if (!dolt.readOnly) this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
+        }
+      } finally {
+        this.freshening = null;
+      }
+    })();
+    return this.freshening;
+  }
+
+  /** Check Dolt for other writers' changes now (ignores `coherenceMs`). */
+  async refresh(): Promise<void> {
+    await this.ensureFresh(true);
   }
 
   private touchEntity(id: string): void {
@@ -392,14 +552,150 @@ export class GraphKMStore extends EventEmitter {
     return c;
   }
 
-  /** Replace the in-memory graph with what Dolt holds. */
+  /** Replace the in-memory graph with what Dolt holds. The hash is read
+   *  first, so a write landing during the read shows as a change next time. */
   private async reloadFromDolt(): Promise<void> {
     if (!this.dolt) return;
+    const h = await this.dolt.dbHash();
     const g = await this.dolt.readGraph();
     this.graph.clear();
     this.graph.replaceAttributes({});
     this.tolerantImport(g);
     this.setTombstones(tombstonesOf(g));
+    this.lastSeenHash = h;
+    this.stale = false;
+    this.lastCheckAt = this.lastFullReloadAt = Date.now();
+    this.reloadCount++;
+  }
+
+  /** After a bulk `syncGraph`: count the write and adopt the new hash. */
+  private async afterSync(stats: SyncStats): Promise<void> {
+    if (!this.dolt) return;
+    const n = stats.entitiesWritten + stats.entitiesDeleted + stats.relationsWritten +
+      stats.relationsDeleted + stats.tombstonesWritten + stats.tombstonesDeleted;
+    this.lastSeenHash = await this.dolt.dbHash();
+    this.stale = false;
+    if (n > 0) await this.noteWrite();
+  }
+
+  // ------------------------------------------------------------------
+  // Versioning (Dolt). On LevelDB every method answers "not versioned"
+  // (null, [] or reason 'not-versioned') and never throws.
+  // ------------------------------------------------------------------
+
+  /** True on Dolt: commits, tags, revert and history are available. */
+  get versioned(): boolean {
+    return this.dolt !== null;
+  }
+
+  /**
+   * Commit all working changes now, authored `<name> <<name>@km-core>`
+   * (name sanitised to `[A-Za-z0-9._-]`). Waits for in-flight writes and
+   * cancels the debounce timer. Nothing to commit → `{ committed: false }`.
+   */
+  async commitVersion(message: string, author = 'km-core'): Promise<VersionCommit> {
+    if (!this.dolt) return { committed: false, reason: 'not-versioned' };
+    this.assertWritable('commitVersion');
+    await this.settle();
+    this.cancelCommitTimer();
+    const name = author.replace(/[^A-Za-z0-9._-]/g, '_') || 'km-core';
+    const r = await this.dolt.commit(message, `${name} <${name}@km-core>`);
+    this.pendingWrites = 0;
+    this.adoptHash(r.before, r.after);
+    return r.committed ? { committed: true, commit: r.hash } : { committed: false };
+  }
+
+  /** Tag HEAD (allowed on a read-only store). Null when not versioned. */
+  async createSnapshotTag(name: string, message?: string): Promise<TagInfo | null> {
+    if (!this.dolt) return null;
+    return this.dolt.createTag(name, message ?? name);
+  }
+
+  /** Tags starting with `prefix`, newest first. Empty when not versioned. */
+  async listSnapshotTags(prefix = 'snapshot/'): Promise<TagInfo[]> {
+    if (!this.dolt) return [];
+    return this.dolt.listTags(prefix);
+  }
+
+  /**
+   * Move this store (and the database) back to tag `name` on the running
+   * server: pending writes are committed first, records written since the
+   * tag survive (resetHard), the graph is reloaded in place, `store:reloaded`
+   * is emitted and a JSON export is scheduled.
+   */
+  async restoreToTag(name: string): Promise<TagRestore> {
+    if (!this.dolt) return { restored: false, reason: 'not-versioned' };
+    this.assertWritable('restoreToTag');
+    await this.settle();
+    await this.commitPending();
+    const r = await this.dolt.resetHard(name);
+    await this.reloadFromDolt();
+    this.emit('store:reloaded', { reason: 'restore', nodes: this.graph.order, edges: this.graph.size } satisfies DoltReloadEvent);
+    this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
+    return { restored: true, commit: r.commit };
+  }
+
+  /**
+   * `DOLT_REVERT` one commit, if it touched nothing outside `scope`.
+   *
+   * Dolt's working set is shared by every writer on the branch, so one
+   * commit can carry another writer's rows. A commit that touched any entity
+   * or relation outside `scope`, or any record row, is refused with
+   * `outside-scope` and nothing changes. A revert that fails is `conflict`.
+   */
+  async revertCommit(hash: string, scope: RevertScope, author = 'km-core'): Promise<CommitRevert> {
+    if (!this.dolt) return { status: 'not-versioned' };
+    if (typeof hash !== 'string' || !DOLT_HASH_RE.test(hash)) {
+      throw new Error(`revertCommit: invalid commit hash ${JSON.stringify(hash)}`);
+    }
+    this.assertWritable('revertCommit');
+    await this.settle();
+    await this.commitPending();
+    let touched;
+    try {
+      touched = await this.dolt.commitTouches(hash);
+    } catch (err) {
+      return { status: 'conflict', reason: err instanceof Error ? err.message : String(err) };
+    }
+    const ents = new Set([...scope.entities].map(String));
+    const rels = new Set([...scope.relations].map((r) => relationKey(String(r.from), String(r.type), String(r.to))));
+    const outside: string[] = [];
+    for (const id of touched.entities) if (!ents.has(id)) outside.push(`entity ${id}`);
+    for (const r of touched.relations) {
+      const k = relationKey(r.from, r.type, r.to);
+      if (!rels.has(k)) outside.push(`relation ${r.from} -${r.type}-> ${r.to}`);
+    }
+    for (const t of touched.tombstones) {
+      if (t.kind === 'entity' ? !ents.has(t.key) : !rels.has(t.key)) outside.push(`tombstone ${t.kind} ${t.key.replace(/\u0000/g, '|')}`);
+    }
+    if (touched.records > 0) outside.push(`${touched.records} record row(s)`);
+    if (outside.length > 0) {
+      return { status: 'outside-scope', reason: `commit ${hash} also touched ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ` and ${outside.length - 5} more` : ''}` };
+    }
+    const name = author.replace(/[^A-Za-z0-9._-]/g, '_') || 'km-core';
+    let commit: string;
+    try {
+      commit = await this.dolt.revert(hash, `${name} <${name}@km-core>`);
+    } catch (err) {
+      await this.reloadFromDolt().catch(() => undefined);
+      return { status: 'conflict', reason: err instanceof Error ? err.message : String(err) };
+    }
+    await this.reloadFromDolt();
+    this.emit('store:reloaded', { reason: 'revert', nodes: this.graph.order, edges: this.graph.size } satisfies DoltReloadEvent);
+    if (!this.dolt.readOnly) this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
+    return { status: 'reverted', commit };
+  }
+
+  /** Every commit that changed entity `id`, oldest first. Null when not versioned. */
+  async entityHistory(id: string): Promise<EntityHistoryEntry[] | null> {
+    if (!this.dolt) return null;
+    return this.dolt.entityHistory(id);
+  }
+
+  /** A copy of the live graph (the migration verifies against it). */
+  async toSerialized(): Promise<SerializedGraph> {
+    await this.ensureFresh();
+    return structuredClone(this.graph.export() as SerializedGraph);
   }
 
   /**
@@ -425,8 +721,15 @@ export class GraphKMStore extends EventEmitter {
         const deleteTombstones: NonNullable<DoltChanges['deleteTombstones']> = [];
         for (const k of Object.keys(all.entities)) if (!(k in kept.entities)) deleteTombstones.push({ kind: 'entity', key: k });
         for (const k of Object.keys(all.relations)) if (!(k in kept.relations)) deleteTombstones.push({ kind: 'relation', key: k });
-        if (deleteTombstones.length > 0) await this.dolt.applyChanges({ deleteTombstones });
+        if (deleteTombstones.length > 0) {
+          await this.dolt.applyChanges({ deleteTombstones });
+          await this.noteWrite();
+        }
       }
+    }
+    if (this.dolt) {
+      this.lastSeenHash = await this.dolt.dbHash();
+      this.lastCheckAt = this.lastFullReloadAt = Date.now();
     }
     this.exporter.setDangling(this.persistence.lastReport?.dangling ?? new Map());
     if (this.persistence.lastReport?.read) this.exporter.noteRead(this.persistence.lastReport.read);
@@ -462,7 +765,7 @@ export class GraphKMStore extends EventEmitter {
       this.tolerantImport(merged);
       this.setTombstones(pruneTombstones(tombstonesOf(merged), this.tombstoneTtlMs));
     }
-    if (this.dolt && merged !== null) await this.dolt.syncGraph(this.graph.export() as SerializedGraph);
+    if (this.dolt && merged !== null) await this.afterSync(await this.dolt.syncGraph(this.graph.export() as SerializedGraph));
     // Even when the graph did not change, a source file may be BEHIND it
     // (the live copy of an entity was newer); the export brings it level.
     // Unchanged files are not rewritten, so this is cheap.
@@ -554,7 +857,7 @@ export class GraphKMStore extends EventEmitter {
       await this.open();
     }
     this.tolerantImport(serialized);
-    if (this.dolt) await this.dolt.syncGraph(this.graph.export() as SerializedGraph);
+    if (this.dolt) await this.afterSync(await this.dolt.syncGraph(this.graph.export() as SerializedGraph));
   }
 
   /**
@@ -839,6 +1142,7 @@ export class GraphKMStore extends EventEmitter {
    * `putEntity` JSDoc for the full footgun discussion.
    */
   async getEntity(id: EntityId): Promise<Entity | undefined> {
+    await this.ensureFresh();
     if (!this.graph.hasNode(id)) return undefined;
     return this.graph.getNodeAttributes(id) as Entity;
   }
@@ -905,6 +1209,7 @@ export class GraphKMStore extends EventEmitter {
     cls: string,
     opts?: { includeSuperseded?: boolean },
   ): Promise<Entity[]> {
+    await this.ensureFresh();
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     const matches: Entity[] = [];
@@ -922,6 +1227,7 @@ export class GraphKMStore extends EventEmitter {
    * `findByOntologyClass`). KM roadmap P5: the trust recompute walks all.
    */
   async allEntities(opts?: { includeSuperseded?: boolean }): Promise<Entity[]> {
+    await this.ensureFresh();
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     const out: Entity[] = [];
@@ -961,6 +1267,7 @@ export class GraphKMStore extends EventEmitter {
       predicate?: (entity: Entity) => boolean;
     },
   ): Promise<number> {
+    await this.ensureFresh();
     const includeSuperseded = opts?.includeSuperseded === true;
     const predicate = opts?.predicate;
     const nowMs = Date.now();
@@ -995,6 +1302,7 @@ export class GraphKMStore extends EventEmitter {
     cls: string,
     opts?: { includeSuperseded?: boolean },
   ): Promise<string | null> {
+    await this.ensureFresh();
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     let max: string | null = null;
@@ -1031,6 +1339,7 @@ export class GraphKMStore extends EventEmitter {
     selector: { system: string; id: string },
     opts?: { includeSuperseded?: boolean },
   ): Promise<Entity | undefined> {
+    await this.ensureFresh();
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     for (const nodeId of this.graph.nodes()) {
@@ -1081,6 +1390,7 @@ export class GraphKMStore extends EventEmitter {
     contentHash: string,
     opts?: { ontologyClass?: string; includeSuperseded?: boolean },
   ): Promise<Entity[]> {
+    await this.ensureFresh();
     const cls = opts?.ontologyClass ?? 'Observation';
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
@@ -1142,6 +1452,7 @@ export class GraphKMStore extends EventEmitter {
     limit: number,
     opts?: { ontologyClass?: string; includeSuperseded?: boolean },
   ): Promise<Entity[]> {
+    await this.ensureFresh();
     const cls = opts?.ontologyClass ?? 'Observation';
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
@@ -1390,6 +1701,7 @@ export class GraphKMStore extends EventEmitter {
     filter: Partial<Relation>,
     opts: { withKey?: boolean } = {},
   ): Promise<Array<Relation & { key?: string }>> {
+    await this.ensureFresh();
     const matches: Array<Relation & { key?: string }> = [];
     for (const edgeId of this.graph.edges()) {
       const r = this.graph.getEdgeAttributes(edgeId) as Relation;
@@ -1433,6 +1745,7 @@ export class GraphKMStore extends EventEmitter {
    * underlying op for API consistency).
    */
   async getDegree(id: EntityId): Promise<number> {
+    await this.ensureFresh();
     if (!this.graph.hasNode(id)) return 0;
     return this.graph.degree(id);
   }
@@ -1448,6 +1761,7 @@ export class GraphKMStore extends EventEmitter {
    * the graph, returns an empty array.
    */
   async getSupersessionChain(id: EntityId): Promise<Entity[]> {
+    await this.ensureFresh();
     if (!this.graph.hasNode(id)) return [];
     const visited = new Set<EntityId>();
     // Phase 1: walk backward via the `supersedes` attribute, building
@@ -1634,6 +1948,7 @@ export class GraphKMStore extends EventEmitter {
     filter?: FilterObject,
     opts?: { includeSuperseded?: boolean },
   ): AsyncIterable<Entity> {
+    await this.ensureFresh();
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     for (const nodeId of this.graph.nodes()) {
@@ -1670,6 +1985,7 @@ export class GraphKMStore extends EventEmitter {
    * debounce window and assert byte-equal output immediately.
    */
   async exportJson(): Promise<void> {
+    await this.ensureFresh();
     this.exporter.cancelPending();
     await this.exporter.exportJson(this.graph.export() as SerializedGraph);
   }
@@ -1715,7 +2031,18 @@ export class GraphKMStore extends EventEmitter {
    * caller ever passed the flag on a store it did mutate.
    */
   async close(): Promise<void> {
+    if (this.dolt) {
+      await this.settle();
+      this.cancelCommitTimer();
+    }
     await this.exporter.flush();
+    if (this.dolt && this.initialized && !this.dolt.readOnly) {
+      try {
+        await this.commitPending();
+      } catch (err) {
+        process.stderr.write(`[km-core/store] final commit on close failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
     if (this.initialized && this.persistOnClose) {
       try {
         await this.persistence.persistGraph(

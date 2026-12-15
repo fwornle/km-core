@@ -65,14 +65,14 @@ interface GitEnv {
  * Allowed character set in the trailing timestamp segment covers the output of
  * `new Date().toISOString().replace(/[:.]/g, '-')` (digits, `T`, `Z`, `-`).
  */
-const SNAPSHOT_ID_REGEX = /^snapshot\/[a-zA-Z0-9._-]+-\d{4}-\d{2}-\d{2}T[\dTZ.\-]+$/;
+export const SNAPSHOT_ID_REGEX = /^snapshot\/[a-zA-Z0-9._-]+-\d{4}-\d{2}-\d{2}T[\dTZ.\-]+$/;
 
 /**
  * Label injection regex (T-44-04-02 mitigation). Restricted to a safe shell
  * character set; combined with `JSON.stringify` quoting on the commit message,
  * this gives defense-in-depth against command-injection via label.
  */
-const LABEL_REGEX = /^[a-zA-Z0-9._-]+$/;
+export const LABEL_REGEX = /^[a-zA-Z0-9._-]+$/;
 
 export class SnapshotManager {
   constructor(private readonly opts: SnapshotManagerOptions) {}

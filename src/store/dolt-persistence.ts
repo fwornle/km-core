@@ -14,6 +14,7 @@ import mysql from 'mysql2/promise';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import type { Entity, Relation, SerializedGraph } from '../types/entity.js';
 import { type ExportLayout, domainLayout } from './layout.js';
+import { SNAPSHOT_ID_REGEX } from '../snapshots/SnapshotManager.js';
 import { relationKey, TOMBSTONES_ATTR, type Tombstone, type Tombstones } from './merge.js';
 import {
   type HydrateReport,
@@ -65,6 +66,8 @@ export interface DoltStoreOptions {
 }
 
 export const DOLT_DATABASE_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+/** A Dolt commit hash (base32, 32 characters). */
+export const DOLT_HASH_RE = /^[0-9a-v]{32}$/;
 export const DOLT_DEFAULT_AUTHOR = 'km-core <km-core@km-core>';
 
 interface ResolvedConn {
@@ -186,6 +189,59 @@ export interface SyncStats {
   relationsSkipped: number;
 }
 
+export interface CommitResult {
+  committed: boolean;
+  /** HEAD after the commit (absent when nothing was committed). */
+  hash?: string;
+  before: string;
+  after: string;
+}
+
+export interface TagInfo {
+  name: string;
+  commit: string;
+  tagger: string;
+  email: string;
+  date: string;
+  message: string;
+}
+
+/** Everything one commit changed. */
+export interface CommitTouches {
+  entities: string[];
+  relations: RelationTriple[];
+  /** Changed `records` rows. */
+  records: number;
+  tombstones: Array<{ kind: TombstoneKind; key: string }>;
+}
+
+/** One commit in an entity's history. */
+export interface EntityHistoryEntry {
+  commit: string;
+  change: 'added' | 'modified' | 'removed';
+  author: string;
+  email: string;
+  date: string;
+  message: string;
+}
+
+function toIso(v: unknown): string {
+  if (v instanceof Date) return v.toISOString();
+  const d = new Date(String(v).replace(' ', 'T') + (/[zZ+]/.test(String(v)) ? '' : 'Z'));
+  return Number.isNaN(d.getTime()) ? String(v) : d.toISOString();
+}
+
+function toTag(r: RowDataPacket): TagInfo {
+  return {
+    name: String(r.tag_name),
+    commit: String(r.tag_hash),
+    tagger: String(r.tagger),
+    email: String(r.email),
+    date: toIso(r.date),
+    message: String(r.message ?? ''),
+  };
+}
+
 export interface DoltPersistenceOptions {
   domains?: readonly string[];
   layout?: ExportLayout;
@@ -297,6 +353,8 @@ export class DoltPersistence implements PersistenceBackend {
       connectionLimit: this.options.poolSize ?? 4,
       waitForConnections: true,
       charset: 'utf8mb4',
+      // Dolt's DATETIMEs (dolt_log, dolt_tags) are UTC; read them as strings.
+      dateStrings: true,
     });
     const pool = this.pool;
     await withRetry(() => pool.query('SELECT 1'), this.options.connectTimeoutMs ?? 30000, c);
@@ -346,20 +404,202 @@ export class DoltPersistence implements PersistenceBackend {
     if (this.readOnly) throw new Error(`km-core/dolt: ${this.location} is opened read-only`);
   }
 
-  /** Commit all working changes. Returns false when there was nothing to commit. */
-  async commitAll(message: string, author?: string): Promise<boolean> {
+  /**
+   * `DOLT_COMMIT -a` of all working changes, on one connection. "Nothing to
+   * commit" is `{ committed: false }`. `before`/`after` are the database
+   * hashes around the commit, so a store can tell its own commit from
+   * another writer's change.
+   */
+  async commit(message: string, author?: string): Promise<CommitResult> {
     this.assertWritable();
     const pool = await this.db();
+    const conn = await pool.getConnection();
     try {
-      await pool.query(`CALL DOLT_COMMIT('-a', '-m', ?, '--author', ?)`, [
-        message,
-        author ?? this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR,
-      ]);
-      return true;
-    } catch (err) {
-      if (/nothing to commit/i.test(errMessage(err))) return false;
-      throw err;
+      const before = await DoltPersistence.hashOf(conn);
+      try {
+        await conn.query(`CALL DOLT_COMMIT('-a', '-m', ?, '--author', ?)`, [
+          message,
+          author ?? this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR,
+        ]);
+      } catch (err) {
+        if (/nothing to commit/i.test(errMessage(err))) return { committed: false, before, after: before };
+        throw err;
+      }
+      const [rows] = await conn.query<RowDataPacket[]>(`SELECT HASHOF('HEAD') AS h`);
+      const after = await DoltPersistence.hashOf(conn);
+      return { committed: true, hash: String(rows[0].h), before, after };
+    } finally {
+      conn.release();
     }
+  }
+
+  private static async hashOf(conn: PoolConnection | Pool): Promise<string> {
+    const [rows] = await conn.query<RowDataPacket[]>('SELECT DOLT_HASHOF_DB() AS h');
+    return String(rows[0].h);
+  }
+
+  /** Hash of HEAD's commit. */
+  async headHash(): Promise<string> {
+    const rows = await this.query(`SELECT HASHOF('HEAD') AS h`);
+    return String(rows[0].h);
+  }
+
+  /** Hash of the whole database including uncommitted working changes:
+   *  changes whenever any writer writes (`DOLT_HASHOF_DB()`, present in
+   *  Dolt 2.8.3). */
+  async dbHash(): Promise<string> {
+    return DoltPersistence.hashOf(await this.db());
+  }
+
+  private static checkHash(hash: string): void {
+    if (typeof hash !== 'string' || !DOLT_HASH_RE.test(hash)) {
+      throw new Error(`km-core/dolt: invalid commit hash ${JSON.stringify(hash)}`);
+    }
+  }
+
+  private static checkTag(name: string): void {
+    if (typeof name !== 'string' || !SNAPSHOT_ID_REGEX.test(name)) {
+      throw new Error(`km-core/dolt: invalid tag name ${JSON.stringify(name)}`);
+    }
+  }
+
+  /** Tag HEAD. Allowed on a read-only store: a tag changes no data. */
+  async createTag(name: string, message: string): Promise<TagInfo> {
+    DoltPersistence.checkTag(name);
+    await this.query(`CALL DOLT_TAG(?, 'HEAD', '-m', ?)`, [name, message]);
+    const rows = await this.query(
+      'SELECT tag_name, tag_hash, tagger, email, date, message FROM dolt_tags WHERE tag_name = ?',
+      [name],
+    );
+    return toTag(rows[0]);
+  }
+
+  /** Tags whose name starts with `prefix`, newest first. */
+  async listTags(prefix: string): Promise<TagInfo[]> {
+    const rows = await this.query(
+      'SELECT tag_name, tag_hash, tagger, email, date, message FROM dolt_tags WHERE tag_name LIKE ? ORDER BY date DESC, tag_name DESC',
+      [`${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%`],
+    );
+    return rows.map(toTag);
+  }
+
+  /**
+   * Move the branch to `ref` (a snapshot tag or a commit hash), keeping the
+   * `records` table as it is now: a restore must not roll back changeset
+   * records. The kept records are committed when they differ from `ref`'s.
+   */
+  async resetHard(ref: string): Promise<{ commit: string; recordsKept: boolean }> {
+    this.assertWritable();
+    if (!DOLT_HASH_RE.test(ref)) DoltPersistence.checkTag(ref);
+    const pool = await this.db();
+    return this.serial(async () => {
+      const conn = await pool.getConnection();
+      try {
+        const [saved] = await conn.query<RowDataPacket[]>('SELECT prefix, id, value FROM records ORDER BY prefix, id');
+        await conn.query(`CALL DOLT_RESET('--hard', ?)`, [ref]);
+        const [now] = await conn.query<RowDataPacket[]>('SELECT prefix, id, value FROM records ORDER BY prefix, id');
+        const same = canonicalJson(saved) === canonicalJson(now);
+        if (!same) {
+          await conn.beginTransaction();
+          try {
+            await conn.query('DELETE FROM records');
+            for (const part of chunks(saved, KEY_CHUNK)) {
+              await conn.query(
+                `INSERT INTO records (prefix, id, value) VALUES ${placeholders(3, part.length)}`,
+                part.flatMap((r) => [r.prefix, r.id, r.value === null ? null : JSON.stringify(r.value)]),
+              );
+            }
+            await conn.commit();
+          } catch (err) {
+            await conn.rollback().catch(() => undefined);
+            throw err;
+          }
+          await conn.query(`CALL DOLT_COMMIT('-a', '-m', ?, '--author', ?)`, [
+            `km-core: keep records across restore to ${ref}`,
+            this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR,
+          ]);
+        }
+        const [h] = await conn.query<RowDataPacket[]>(`SELECT HASHOF('HEAD') AS h`);
+        return { commit: String(h[0].h), recordsKept: !same };
+      } finally {
+        conn.release();
+      }
+    });
+  }
+
+  /** What one commit changed, read from `dolt_diff(<hash>~1, <hash>, …)`. */
+  async commitTouches(hash: string): Promise<CommitTouches> {
+    DoltPersistence.checkHash(hash);
+    const parent = `${hash}~1`;
+    const [ents, rels, recs, stones] = await Promise.all([
+      this.query('SELECT to_id, from_id FROM DOLT_DIFF(?, ?, ?)', [parent, hash, 'entities']),
+      this.query(
+        'SELECT to_from_id, to_type, to_to_id, from_from_id, from_type, from_to_id FROM DOLT_DIFF(?, ?, ?)',
+        [parent, hash, 'relations'],
+      ),
+      this.query('SELECT COUNT(*) AS n FROM DOLT_DIFF(?, ?, ?)', [parent, hash, 'records']),
+      this.query('SELECT to_kind, to_key, from_kind, from_key FROM DOLT_DIFF(?, ?, ?)', [parent, hash, 'tombstones']),
+    ]);
+    const entities = new Set<string>();
+    for (const r of ents) for (const v of [r.to_id, r.from_id]) if (v !== null && v !== undefined) entities.add(String(v));
+    const relations = new Map<string, RelationTriple>();
+    for (const r of rels) {
+      for (const [f, t, o] of [[r.to_from_id, r.to_type, r.to_to_id], [r.from_from_id, r.from_type, r.from_to_id]]) {
+        if (f === null || f === undefined) continue;
+        const tr = { from: String(f), type: String(t), to: String(o) };
+        relations.set(relationKey(tr.from, tr.type, tr.to), tr);
+      }
+    }
+    const tombstones: Array<{ kind: TombstoneKind; key: string }> = [];
+    for (const r of stones) {
+      for (const [k, key] of [[r.to_kind, r.to_key], [r.from_kind, r.from_key]]) {
+        if (k !== null && k !== undefined) tombstones.push({ kind: k as TombstoneKind, key: String(key) });
+      }
+    }
+    return { entities: [...entities], relations: [...relations.values()], records: Number(recs[0]?.n ?? 0), tombstones };
+  }
+
+  /** `DOLT_REVERT` of one commit. On error the working set is reset and the
+   *  error rethrown. Returns the revert commit's hash. */
+  async revert(hash: string, author?: string): Promise<string> {
+    this.assertWritable();
+    DoltPersistence.checkHash(hash);
+    const pool = await this.db();
+    return this.serial(async () => {
+      const conn = await pool.getConnection();
+      try {
+        try {
+          await conn.query(`CALL DOLT_REVERT(?, '--author', ?)`, [hash, author ?? this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR]);
+        } catch (err) {
+          await conn.query(`CALL DOLT_RESET('--hard')`).catch(() => undefined);
+          throw err;
+        }
+        const [h] = await conn.query<RowDataPacket[]>(`SELECT HASHOF('HEAD') AS h`);
+        return String(h[0].h);
+      } finally {
+        conn.release();
+      }
+    });
+  }
+
+  /** Every commit that changed entity `id`, oldest first (uncommitted
+   *  working changes excluded). */
+  async entityHistory(id: string): Promise<EntityHistoryEntry[]> {
+    const rows = await this.query(
+      `SELECT d.to_commit AS commit_hash, d.diff_type, l.committer, l.email, l.date, l.message
+         FROM dolt_diff_entities d JOIN dolt_log l ON l.commit_hash = d.to_commit
+        WHERE (d.to_id = ? OR d.from_id = ?) AND d.to_commit <> 'WORKING'
+        ORDER BY l.date ASC, l.commit_order ASC`,
+      [id, id],
+    );
+    return rows.map((r) => ({
+      commit: String(r.commit_hash),
+      change: String(r.diff_type) as EntityHistoryEntry['change'],
+      author: String(r.committer),
+      email: String(r.email),
+      date: toIso(r.date),
+      message: String(r.message),
+    }));
   }
 
   // ------------------------------------------------------------------
@@ -420,7 +660,7 @@ export class DoltPersistence implements PersistenceBackend {
       const e = s.entitiesWritten + s.entitiesDeleted;
       const r = s.relationsWritten + s.relationsDeleted;
       const n = e + r + s.tombstonesWritten + s.tombstonesDeleted;
-      if (n > 0) await this.commitAll(`km-core: import JSON exports (${e} entities, ${r} relations)`);
+      if (n > 0) await this.commit(`km-core: import JSON exports (${e} entities, ${r} relations)`);
       imported = `imported ${e} entity, ${r} relation, ${s.tombstonesWritten + s.tombstonesDeleted} tombstone row change(s)`;
     } else if (!this.readOnly) {
       imported = 'nothing imported';
@@ -470,11 +710,16 @@ export class DoltPersistence implements PersistenceBackend {
       deleteTombstones: [],
     };
 
-    const curNodes = new Map(cur.nodes.map((n) => [n.key, entityFingerprint(n.key, n.attributes)]));
+    // Unchanged rows are the common case (on hydrate, merge hands back the
+    // very attribute objects `cur` holds), so reference equality is checked
+    // before fingerprinting.
+    const curNodes = new Map(cur.nodes.map((n) => [n.key, n.attributes]));
     const want = new Set<string>();
     for (const n of target.nodes) {
       want.add(n.key);
-      if (curNodes.get(n.key) !== entityFingerprint(n.key, n.attributes)) {
+      const have = curNodes.get(n.key);
+      if (have === n.attributes) continue;
+      if (have === undefined || entityFingerprint(n.key, have) !== entityFingerprint(n.key, n.attributes)) {
         changes.upsertEntities.push({ key: n.key, attributes: n.attributes });
       }
     }
@@ -485,10 +730,10 @@ export class DoltPersistence implements PersistenceBackend {
       type: String((e.attributes as { type?: unknown } | undefined)?.type ?? ''),
       to: e.target,
     });
-    const curEdges = new Map<string, string>();
+    const curEdges = new Map<string, Relation>();
     for (const e of cur.edges) {
       const t = tripleOf(e);
-      curEdges.set(relationKey(t.from, t.type, t.to), relationFingerprint(t, e.attributes));
+      curEdges.set(relationKey(t.from, t.type, t.to), e.attributes);
     }
     const wantEdges = new Set<string>();
     for (const e of target.edges) {
@@ -500,7 +745,9 @@ export class DoltPersistence implements PersistenceBackend {
       const k = relationKey(t.from, t.type, t.to);
       if (wantEdges.has(k)) continue;
       wantEdges.add(k);
-      if (curEdges.get(k) !== relationFingerprint(t, e.attributes)) {
+      const have = curEdges.get(k);
+      if (have === e.attributes) continue;
+      if (have === undefined || relationFingerprint(t, have) !== relationFingerprint(t, e.attributes)) {
         changes.upsertRelations.push({ ...t, attributes: e.attributes });
       }
     }
@@ -547,10 +794,23 @@ export class DoltPersistence implements PersistenceBackend {
     return stats;
   }
 
-  /** Apply row-level changes in ONE transaction; rolled back on error. */
-  async applyChanges(changes: DoltChanges): Promise<void> {
+  /** Apply row-level changes in ONE transaction; rolled back on error.
+   *  `before`/`after` are the database hashes around it (D-13: a store
+   *  adopts `after` when `before` is the hash it last saw). */
+  async applyChanges(changes: DoltChanges): Promise<{ before: string; after: string }> {
     this.assertWritable();
-    await this.transaction((conn) => this.applyOn(conn, changes));
+    let before = '';
+    let after = '';
+    await this.transaction(
+      async (conn) => {
+        before = await DoltPersistence.hashOf(conn);
+        await this.applyOn(conn, changes);
+      },
+      async (conn) => {
+        after = await DoltPersistence.hashOf(conn);
+      },
+    );
+    return { before, after };
   }
 
   /**
@@ -609,7 +869,10 @@ export class DoltPersistence implements PersistenceBackend {
   }
 
   /** One SQL transaction on one connection, under the writer mutex. */
-  async transaction<T>(fn: (conn: PoolConnection) => Promise<T>): Promise<T> {
+  async transaction<T>(
+    fn: (conn: PoolConnection) => Promise<T>,
+    afterCommit?: (conn: PoolConnection) => Promise<void>,
+  ): Promise<T> {
     const pool = await this.db();
     return this.serial(async () => {
       const conn = await pool.getConnection();
@@ -618,6 +881,7 @@ export class DoltPersistence implements PersistenceBackend {
         try {
           const out = await fn(conn);
           await conn.commit();
+          if (afterCommit) await afterCommit(conn);
           return out;
         } catch (err) {
           await conn.rollback().catch(() => undefined);
