@@ -357,8 +357,22 @@ export class GraphKMStore extends EventEmitter {
    * (changesets use it). Each write is durable immediately.
    */
   get records(): RecordStore {
-    return this.persistence;
+    if (!this.dolt) return this.persistence;
+    // On Dolt a record write is row-level SQL like any other write: it counts
+    // toward the next debounced commit (D-11), so the changeset record a gate
+    // saves after a changeset's commit lands in the following one.
+    if (!this.recordView) {
+      const p = this.persistence;
+      this.recordView = {
+        putRecord: async (prefix, id, value) => { await p.putRecord(prefix, id, value); await this.noteWrite(); },
+        getRecord: (prefix, id) => p.getRecord(prefix, id),
+        deleteRecord: async (prefix, id) => { await p.deleteRecord(prefix, id); await this.noteWrite(); },
+        listRecords: (prefix) => p.listRecords(prefix),
+      };
+    }
+    return this.recordView;
   }
+  private recordView: RecordStore | null = null;
 
   /** Which durable store backs this graph. */
   get backend(): 'leveldb' | 'dolt' {

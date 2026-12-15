@@ -1,5 +1,5 @@
 // Changesets and curation policies: every write as a reviewable unit.
-export { CurationGate } from './gate.js';
+export { CurationGate, changesetCommitMessage } from './gate.js';
 export type { CurationGateOptions, ListFilter, ProducerSettings, RevertOptions, RevertResult } from './gate.js';
 export { fingerprint } from './undo.js';
 export { applyOntologyOps, revertOntologyOps, ontologyConflicts, checkOntologyOp } from './ontology-edit.js';

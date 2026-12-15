@@ -120,6 +120,9 @@ export interface ChangeSet {
   error?: string;
   /** What applying changed, for revert(); absent on changesets applied before undo existed. */
   undo?: ChangeSetUndo;
+  /** The Dolt commit that holds exactly this changeset's writes (a versioned
+   *  store only); `revert()` tries `DOLT_REVERT` of it first. */
+  commit?: string;
   /** Each time it was undone, newest last. */
   reverts?: ChangeSetRevert[];
   /**
@@ -180,12 +183,17 @@ export interface ChangeSetJoin {
 export interface ChangeSetRevert extends ChangeSetReview {
   /** Back to `held` (true) or `reverted` for good. */
   hold: boolean;
+  /** The commit the revert made (a versioned store only). */
+  commit?: string;
+  /** How it was undone: `DOLT_REVERT` of the changeset's commit, or the
+   *  recorded undo ops (no commit, or the commit was out of scope). */
+  method?: 'dolt-revert' | 'undo-ops';
 }
 
 /** What a writer hands to `submit()`: everything but the bookkeeping. */
 export type ChangeSetInput = Omit<
   ChangeSet,
-  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'reverts' | 'joined' | 'aliases' | 'outcomes'
+  'id' | 'createdAt' | 'status' | 'decision' | 'review' | 'appliedAt' | 'error' | 'undo' | 'commit' | 'reverts' | 'joined' | 'aliases' | 'outcomes'
 > & { id?: string };
 
 export type CurationAction = 'apply' | 'hold' | 'discard';

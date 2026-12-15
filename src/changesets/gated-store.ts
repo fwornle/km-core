@@ -32,8 +32,12 @@ export interface ChangeContext {
 }
 
 type WriteMethods = 'putEntity' | 'addRelation' | 'deleteEntity' | 'mergeAttributes' | 'batch';
+/** Versioning calls that would step around the gate. A gated writer cannot
+ *  reach them; a migration uses `.raw`. */
+const VERSION_METHODS = ['commitVersion', 'restoreToTag', 'revertCommit'] as const;
+type VersionMethods = (typeof VERSION_METHODS)[number];
 
-export interface GatedStore extends Omit<GraphKMStore, WriteMethods> {
+export interface GatedStore extends Omit<GraphKMStore, WriteMethods | VersionMethods> {
   putEntity(entity: Partial<Entity> & { name: string; entityType: string }, opts?: PutEntityOpts): Promise<EntityId>;
   addRelation(relation: Relation, opts?: { allowSelfReference?: boolean; allowDuplicate?: boolean }): Promise<void>;
   deleteEntity(id: EntityId): Promise<boolean>;
@@ -180,6 +184,9 @@ export function gatedStore(
   const proxy = new Proxy(store, {
     get(target, prop, receiver) {
       if (prop === 'raw') return store;
+      if (typeof prop === 'string' && (VERSION_METHODS as readonly string[]).includes(prop)) {
+        return () => Promise.reject(new Error(`gatedStore: ${prop} is not available behind the curation gate; use .raw (migrations only)`));
+      }
       if (prop === 'lastChangeset') return lastChangeset;
       if (typeof prop === 'string' && prop in overrides) return overrides[prop as keyof typeof overrides];
       const value = Reflect.get(target, prop, receiver);

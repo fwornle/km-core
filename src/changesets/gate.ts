@@ -353,15 +353,47 @@ export class CurationGate extends EventEmitter {
       ];
       if (changed.length) throw new Error(`changeset ${id}: ${changed.length} ${changed.length === 1 ? 'item has' : 'items have'} changed since it was applied (${changed.slice(0, 5).join(', ')}); revert the later change first, or force`);
     }
-    const back = undoOps(cs.undo);
-    if (back.length) await this.store.batch(back);
+    // A versioned store first tries DOLT_REVERT of the changeset's own
+    // commit. revertCommit refuses a commit that carries rows outside the
+    // changeset (the working set is shared by every writer), and then the
+    // recorded undo ops put the state back instead.
+    let method: 'dolt-revert' | 'undo-ops' = 'undo-ops';
+    let commit: string | undefined;
+    if (cs.commit && this.store.versioned) {
+      const scope = {
+        entities: Object.keys(cs.undo.entities),
+        relations: Object.keys(cs.undo.relations).map((k) => {
+          const [from, type, to] = k.split('|');
+          return { from, type, to };
+        }),
+      };
+      const r = await this.store.revertCommit(cs.commit, scope, cs.source);
+      if (r.status === 'reverted') {
+        method = 'dolt-revert';
+        commit = r.commit;
+      } else {
+        process.stderr.write(`[km-core/changesets] ${cs.id}: DOLT_REVERT of ${cs.commit} not used (${r.status}${r.reason ? `: ${r.reason}` : ''}); undoing with the recorded ops\n`);
+      }
+    }
+    if (method === 'undo-ops') {
+      const back = undoOps(cs.undo);
+      if (back.length) await this.store.batch(back);
+      if (cs.commit && this.store.versioned) {
+        const r = await this.store.commitVersion(`revert: ${changesetCommitMessage(cs)}`, cs.source);
+        if (r.committed) commit = r.commit;
+      }
+    }
     if (cs.undo.ontology?.length) {
       revertOntologyOps(this.ontology!.dir, cs.undo.ontology);
       await this.ontology!.reload?.();
     }
     const hold = opts.hold === true;
-    cs.reverts = [...(cs.reverts ?? []), { by, at: this.now().toISOString(), hold, ...(note ? { note } : {}) }];
+    cs.reverts = [...(cs.reverts ?? []), {
+      by, at: this.now().toISOString(), hold, ...(note ? { note } : {}),
+      ...(this.store.versioned ? { method, ...(commit ? { commit } : {}) } : {}),
+    }];
     cs.status = hold ? 'held' : 'reverted';
+    delete cs.commit;
     delete cs.undo;
     delete cs.appliedAt;
     await this.save(cs);
@@ -464,6 +496,10 @@ export class CurationGate extends EventEmitter {
       // Ids first, so the undo record (and a re-accept after a revert) names
       // the same entities the store creates.
       cs.ops = withIds(cs.ops);
+      // A versioned store: commit whatever is pending first, so the
+      // changeset's commit holds exactly its own writes.
+      const versioned = this.store.versioned && !this.store.readOnly;
+      if (versioned) await this.store.commitVersion(`km-core: pending writes before ${cs.id}`, 'km-core');
       const before = await captureBefore(this.store, cs.ops);
       let ontology: ChangeSetUndo['ontology'];
       if (cs.ontologyOps?.length) {
@@ -484,6 +520,13 @@ export class CurationGate extends EventEmitter {
         }
       }
       cs.undo = { ...before, after: await captureAfter(this.store, Object.keys(before.entities)), ...(ontology ? { ontology } : {}) };
+      // One changeset = one commit, authored by its producer (D-11). The
+      // changeset record is saved below, AFTER this commit, so it lands in a
+      // later one: a DOLT_REVERT of this commit cannot revert its own record.
+      if (versioned) {
+        const r = await this.store.commitVersion(changesetCommitMessage(cs), cs.source);
+        if (r.committed && r.commit) cs.commit = r.commit;
+      }
     } catch (err) {
       cs.status = 'failed';
       cs.error = err instanceof Error ? err.message : String(err);
@@ -680,4 +723,14 @@ function checkInput(input: ChangeSetInput): void {
   if (typeof input.rationale !== 'string' || input.rationale.trim() === '') {
     throw new Error('changeset needs a rationale');
   }
+}
+
+/**
+ * The Dolt commit message of a changeset: `<kind>: <first line of the
+ * rationale, ≤72 chars> [<id>]`. ChangeSet has no title, so it is derived.
+ */
+export function changesetCommitMessage(cs: Pick<ChangeSet, 'kind' | 'rationale' | 'id'>): string {
+  const first = String(cs.rationale ?? '').split('\n')[0].trim();
+  const title = first.length > 72 ? `${first.slice(0, 71).trimEnd()}…` : first;
+  return `${cs.kind}: ${title || '(no rationale)'} [${cs.id}]`;
 }
