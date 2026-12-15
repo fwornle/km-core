@@ -107,7 +107,12 @@ function errMessage(err: unknown): string {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** Run `fn` until it succeeds or `timeoutMs` has passed, backing off 250 ms → 4 s. */
+/** Server answers that waiting cannot change: the server is up and said no. */
+const PERMANENT_ERRORS = new Set(['ER_BAD_DB_ERROR', 'ER_ACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR']);
+
+/** Run `fn` until it succeeds or `timeoutMs` has passed, backing off 250 ms → 4 s.
+ *  A permanent server answer (PERMANENT_ERRORS) fails at once. */
+
 async function withRetry<T>(fn: () => Promise<T>, timeoutMs: number, c: ResolvedConn): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let delay = 250;
@@ -117,6 +122,10 @@ async function withRetry<T>(fn: () => Promise<T>, timeoutMs: number, c: Resolved
       return await fn();
     } catch (err) {
       last = err;
+      const code = (err as { code?: unknown } | null)?.code;
+      if (typeof code === 'string' && PERMANENT_ERRORS.has(code)) {
+        throw new Error(`km-core/dolt: ${where(c)}: ${errMessage(err)}`);
+      }
       if (Date.now() + delay > deadline) break;
       await sleep(delay);
       delay = Math.min(delay * 2, 4000);

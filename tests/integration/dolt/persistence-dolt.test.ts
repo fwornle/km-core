@@ -246,6 +246,19 @@ describe.skipIf(!HAS_DOLT)('DoltPersistence (real dolt sql-server)', () => {
     await db.drop();
   });
 
+  it('fails at once, without retrying, on a database the server does not have', async () => {
+    const p = new DoltPersistence(
+      server.opts('km_missing_db', { readOnly: true, connectTimeoutMs: 20000 }),
+      tmp,
+    );
+    const t0 = Date.now();
+    const err = await p.connect().then(() => null, (e: Error) => e);
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(err?.message).toMatch(/km_missing_db/);
+    expect(err?.message).toMatch(/database not found|Unknown database/i);
+    await p.close();
+  });
+
   it('names host:port/database and the supervisord program when the server is unreachable', async () => {
     const p = new DoltPersistence(
       { host: '127.0.0.1', port: 1, user: 'root', password: 'sekrit', database: 'nope', connectTimeoutMs: 300 },
