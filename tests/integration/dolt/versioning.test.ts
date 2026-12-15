@@ -34,9 +34,10 @@ describe.skipIf(!HAS_DOLT)('GraphKMStore versioning on Dolt', () => {
 
   async function make(extra: Partial<DoltStoreOptions> = {}) {
     const database = `t_${randomBytes(6).toString('hex')}`;
+    const exportDir = fs.mkdtempSync(path.join(tmp, 'x-'));
     const store = new GraphKMStore({
       dolt: server.opts(database, { createDatabase: true, ...extra }),
-      exportDir: fs.mkdtempSync(path.join(tmp, 'x-')),
+      exportDir,
       debounceMs: 0,
     });
     await store.open();
@@ -44,7 +45,7 @@ describe.skipIf(!HAS_DOLT)('GraphKMStore versioning on Dolt', () => {
     cleanup.push(() => store.close(), () => conn.end());
     const rows = async (sql: string, p: unknown[] = []) => (await conn.query(sql, p))[0] as Array<Record<string, unknown>>;
     const commits = async () => Number((await rows('SELECT COUNT(*) AS n FROM dolt_log'))[0].n);
-    return { store, conn, rows, commits, database };
+    return { store, conn, rows, commits, database, exportDir };
   }
 
   it('the debounce folds two writes into one commit', async () => {
@@ -134,6 +135,46 @@ describe.skipIf(!HAS_DOLT)('GraphKMStore versioning on Dolt', () => {
     const rec = await store.revertCommit(c2.commit!, { entities: [y], relations: [] });
     expect(rec.status).toBe('outside-scope');
     expect(rec.reason).toMatch(/record/);
+  });
+
+  it('a revert tombstones what it removed, inside the revert commit, so an older export cannot bring it back', async () => {
+    const { store, rows, commits, exportDir } = await make();
+    const base = await store.putEntity({ name: 'base', entityType: 'Component' }, { provenance: PROV });
+    await store.commitVersion('base');
+    const x = mintEntityId();
+    await store.putEntity({ id: x, name: 'x', entityType: 'Component' }, { provenance: PROV });
+    await store.addRelation({ from: base, to: x, type: 'uses' });
+    const c1 = await store.commitVersion('add x', 'online-learning');
+
+    // The export as it stands now holds x: a teammate's copy, or our own
+    // file before the next export rewrites it.
+    await store.exportJson();
+    const files = fs.readdirSync(exportDir).filter((f) => f.endsWith('.json'));
+    const stale = new Map(files.map((f) => [f, fs.readFileSync(path.join(exportDir, f), 'utf8')]));
+    expect([...stale.values()].some((s) => s.includes(x))).toBe(true);
+
+    const n0 = await commits();
+    const ok = await store.revertCommit(c1.commit!, { entities: [x], relations: [{ from: base, type: 'uses', to: x }] }, 'reviewer');
+    expect(ok.status).toBe('reverted');
+    // One revert = one commit, still the Revert commit, now carrying the tombstones.
+    expect(await commits()).toBe(n0 + 1);
+    const head = (await rows('SELECT commit_hash, message, committer FROM dolt_log LIMIT 1'))[0];
+    expect(String(head.message)).toMatch(/^Revert "add x"/);
+    expect(head.commit_hash).toBe((ok as { commit: string }).commit);
+    expect(head.committer).toBe('reviewer');
+    expect(await rows('SELECT * FROM dolt_status')).toEqual([]);
+    const stones = await rows('SELECT kind, `key` FROM tombstones ORDER BY kind');
+    expect(stones.map((s) => s.kind)).toEqual(['entity', 'relation']);
+    expect(stones[0].key).toBe(x);
+    expect(String(stones[1].key).split('\u0000')).toEqual([base, 'uses', x]);
+
+    // Put the stale export back and merge it: x stays gone.
+    await new Promise((r) => setTimeout(r, 5));
+    for (const [f, s] of stale) fs.writeFileSync(path.join(exportDir, f), s);
+    await store.reloadSources();
+    expect(await store.getEntity(x)).toBeUndefined();
+    expect(await store.findRelations({ from: base })).toEqual([]);
+    expect(await rows('SELECT id FROM entities WHERE id = ?', [x])).toEqual([]);
   });
 
   it('entity history: one added and three modified', async () => {

@@ -409,18 +409,30 @@ export class DoltPersistence implements PersistenceBackend {
    * commit" is `{ committed: false }`. `before`/`after` are the database
    * hashes around the commit, so a store can tell its own commit from
    * another writer's change.
+   *
+   * `amend: true` folds the working changes into HEAD instead (message
+   * `null` keeps HEAD's message) — a revert's tombstones join the revert
+   * commit that way, so one revert stays one commit.
    */
-  async commit(message: string, author?: string): Promise<CommitResult> {
+  async commit(message: string | null, author?: string, opts: { amend?: boolean } = {}): Promise<CommitResult> {
     this.assertWritable();
     const pool = await this.db();
     const conn = await pool.getConnection();
     try {
       const before = await DoltPersistence.hashOf(conn);
+      let msg = message;
+      if (msg === null) {
+        if (!opts.amend) throw new Error('km-core/dolt: commit needs a message unless it amends');
+        const [m] = await conn.query<RowDataPacket[]>(`SELECT message FROM dolt_log LIMIT 1`);
+        msg = String(m[0].message);
+      }
       try {
-        await conn.query(`CALL DOLT_COMMIT('-a', '-m', ?, '--author', ?)`, [
-          message,
-          author ?? this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR,
-        ]);
+        await conn.query(
+          opts.amend
+            ? `CALL DOLT_COMMIT('-a', '--amend', '-m', ?, '--author', ?)`
+            : `CALL DOLT_COMMIT('-a', '-m', ?, '--author', ?)`,
+          [msg, author ?? this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR],
+        );
       } catch (err) {
         if (/nothing to commit/i.test(errMessage(err))) return { committed: false, before, after: before };
         throw err;

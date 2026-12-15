@@ -536,6 +536,13 @@ export class GraphKMStore extends EventEmitter {
     j.tombstones.set(`${k}\u0000${key}`, { kind: k, key });
   }
 
+  /** The live attributes of relation `t`, or undefined when absent. */
+  private relationAt(t: RelationTriple): Relation | undefined {
+    if (!this.graph.hasNode(t.from) || !this.graph.hasNode(t.to)) return undefined;
+    const k = this.graph.edges(t.from, t.to).find((e) => String((this.graph.getEdgeAttributes(e) as Relation).type) === t.type);
+    return k === undefined ? undefined : (this.graph.getEdgeAttributes(k) as Relation);
+  }
+
   /** The rows a journal touched, read from the CURRENT graph: present →
    *  upsert, absent → delete. Null when nothing was touched. */
   private changesFor(j: WriteJournal): DoltChanges | null {
@@ -549,11 +556,7 @@ export class GraphKMStore extends EventEmitter {
       else c.deleteEntities.push(id);
     }
     for (const t of j.relations.values()) {
-      let attrs: Relation | undefined;
-      if (this.graph.hasNode(t.from) && this.graph.hasNode(t.to)) {
-        const k = this.graph.edges(t.from, t.to).find((e) => String((this.graph.getEdgeAttributes(e) as Relation).type) === t.type);
-        if (k !== undefined) attrs = this.graph.getEdgeAttributes(k) as Relation;
-      }
+      const attrs = this.relationAt(t);
       if (attrs) c.upsertRelations.push({ ...t, attributes: attrs });
       else c.deleteRelations.push(t);
     }
@@ -687,6 +690,13 @@ export class GraphKMStore extends EventEmitter {
       return { status: 'outside-scope', reason: `commit ${hash} also touched ${outside.slice(0, 5).join(', ')}${outside.length > 5 ? ` and ${outside.length - 5} more` : ''}` };
     }
     const name = author.replace(/[^A-Za-z0-9._-]/g, '_') || 'km-core';
+    // What exists now, with the tombstone metadata it would get: a row the
+    // revert removes needs a tombstone, or an older JSON export (a
+    // teammate's, or our own not yet rewritten) brings it back on merge.
+    const had = {
+      entities: touched.entities.filter((id) => this.graph.hasNode(id)).map((id) => ({ id, meta: this.tombstoneMeta(id) })),
+      relations: touched.relations.filter((r) => this.relationAt(r) !== undefined).map((r) => ({ r, meta: this.tombstoneMeta(r.from) })),
+    };
     let commit: string;
     try {
       commit = await this.dolt.revert(hash, `${name} <${name}@km-core>`);
@@ -695,9 +705,45 @@ export class GraphKMStore extends EventEmitter {
       return { status: 'conflict', reason: err instanceof Error ? err.message : String(err) };
     }
     await this.reloadFromDolt();
+    commit = (await this.tombstoneReverted(had, `${name} <${name}@km-core>`)) ?? commit;
     this.emit('store:reloaded', { reason: 'revert', nodes: this.graph.order, edges: this.graph.size } satisfies DoltReloadEvent);
     if (!this.dolt.readOnly) this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
     return { status: 'reverted', commit };
+  }
+
+  /**
+   * After a `DOLT_REVERT`: tombstone every row in `had` that the revert
+   * removed and amend the tombstones into the revert commit. Returns the
+   * amended commit, or null when the revert removed nothing. A row the
+   * revert brought back needs nothing: the commit that deleted it also wrote
+   * its tombstone, and the revert took that tombstone out again.
+   */
+  private async tombstoneReverted(
+    had: { entities: Array<{ id: string; meta: Record<string, unknown> }>; relations: Array<{ r: RelationTriple; meta: Record<string, unknown> }> },
+    author: string,
+  ): Promise<string | null> {
+    if (!this.dolt) return null;
+    const at = new Date().toISOString();
+    const stones = this.tombstones();
+    const upsertTombstones: NonNullable<DoltChanges['upsertTombstones']> = [];
+    for (const { id, meta } of had.entities) {
+      if (this.graph.hasNode(id)) continue;
+      stones.entities[id] = { at, meta };
+      upsertTombstones.push({ kind: 'entity', key: id, tombstone: stones.entities[id] });
+    }
+    for (const { r, meta } of had.relations) {
+      if (this.relationAt(r) !== undefined) continue;
+      const key = relationKey(r.from, r.type, r.to);
+      stones.relations[key] = { at, meta };
+      upsertTombstones.push({ kind: 'relation', key, tombstone: stones.relations[key] });
+    }
+    if (upsertTombstones.length === 0) return null;
+    this.setTombstones(stones);
+    const h = await this.dolt.applyChanges({ upsertTombstones });
+    this.adoptHash(h.before, h.after);
+    const c = await this.dolt.commit(null, author, { amend: true });
+    this.adoptHash(c.before, c.after);
+    return c.hash ?? null;
   }
 
   /** Every commit that changed entity `id`, oldest first. Null when not versioned. */
