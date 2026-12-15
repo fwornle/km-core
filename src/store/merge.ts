@@ -74,7 +74,8 @@ export function tombstonesOf(g: SerializedGraph | null | undefined): Tombstones 
   return { entities: { ...(raw.entities ?? {}) }, relations: { ...(raw.relations ?? {}) } };
 }
 
-function unionTombstones(into: Tombstones, from: Tombstones): void {
+/** Fold `from` into `into`; for a key in both, the newer deletion wins. */
+export function unionTombstones(into: Tombstones, from: Tombstones): void {
   for (const kind of ['entities', 'relations'] as const) {
     for (const [k, t] of Object.entries(from[kind])) {
       const prev = into[kind][k];

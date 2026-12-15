@@ -84,6 +84,7 @@ import {
   pruneTombstones,
   relationKey,
   tombstonesOf,
+  unionTombstones,
   type MergeStats,
   type Tombstones,
 } from './merge.js';
@@ -917,6 +918,14 @@ export class GraphKMStore extends EventEmitter {
       await this.open();
     }
     this.tolerantImport(serialized);
+    // The payload's deletions come along (newer wins, same TTL as open), so a
+    // bulk import cannot drop what keeps an older copy from resurrecting them.
+    const incoming = tombstonesOf(serialized);
+    if (Object.keys(incoming.entities).length + Object.keys(incoming.relations).length > 0) {
+      const t = this.tombstones();
+      unionTombstones(t, incoming);
+      this.setTombstones(pruneTombstones(t, this.tombstoneTtlMs));
+    }
     if (this.dolt) await this.afterSync(await this.dolt.syncGraph(this.graph.export() as SerializedGraph));
   }
 

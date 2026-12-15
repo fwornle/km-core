@@ -16,7 +16,7 @@ export { createDoltDatabase, dropDoltDatabase } from './store/dolt-persistence.j
 export type { DoltStoreOptions } from './store/dolt-persistence.js';
 export { domainLayout } from './store/layout.js';
 export type { ExportLayout } from './store/layout.js';
-export { mergeGraphs, relationKey, tombstonesOf } from './store/merge.js';
+export { mergeGraphs, pruneTombstones, relationKey, tombstonesOf } from './store/merge.js';
 export type { Tombstone, Tombstones, MergeStats } from './store/merge.js';
 
 // CORE-03: UUIDv7 stamping + caller-supplied-id validation.

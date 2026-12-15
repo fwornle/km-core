@@ -177,6 +177,24 @@ describe.skipIf(!HAS_DOLT)('GraphKMStore write-through on Dolt', () => {
     });
   });
 
+  it('restore carries the payload tombstones into Dolt (expired ones pruned)', async () => {
+    const { store, scalar } = await make();
+    const g = seedGraph(3);
+    const recent = new Date(Date.now() - 86_400_000).toISOString();
+    g.attributes = {
+      kmTombstones: {
+        entities: { gone: { at: recent, meta: { project: 'coding' } }, ancient: { at: '2020-01-01T00:00:00.000Z', meta: {} } },
+        relations: { 'a\u0000uses\u0000b': { at: recent, meta: {} } },
+      },
+    };
+    await store.restore(g);
+    expect(await scalar(`SELECT COUNT(*) FROM tombstones WHERE kind = 'entity' AND \`key\` = 'gone'`)).toBe(1);
+    expect(await scalar(`SELECT COUNT(*) FROM tombstones WHERE kind = 'relation'`)).toBe(1);
+    expect(await scalar(`SELECT COUNT(*) FROM tombstones WHERE \`key\` = 'ancient'`)).toBe(0);
+    const t = (await store.toSerialized()).attributes?.kmTombstones as { entities: Record<string, unknown> };
+    expect(Object.keys(t.entities)).toEqual(['gone']);
+  });
+
   it('two concurrent puts are two separate transactions', async () => {
     const { store, backend, scalar } = await make();
     const spy = vi.spyOn(backend, 'applyChanges');
