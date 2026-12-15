@@ -77,7 +77,7 @@ export interface HydrateReport {
   read: Map<string, { text: string; stat: string | null }>;
 }
 
-export class PersistenceManager {
+export class PersistenceManager implements PersistenceBackend {
   private db: ClassicLevel<string, string>;
   private exportDir: string;
   private domains: readonly string[];
@@ -172,37 +172,9 @@ export class PersistenceManager {
    * no `eval`.
    */
   async readMerged(base: SerializedGraph | null): Promise<SerializedGraph | null> {
-    const files: string[] = [];
-    const graphs: Array<SerializedGraph | null> = [base];
-    const seen = new Set<string>();
-    const read = new Map<string, { text: string; stat: string | null }>();
-    for (const f of this.layout.sources()) {
-      const file = path.resolve(f);
-      if (seen.has(file)) continue;
-      seen.add(file);
-      try {
-        const st = await fs.promises.stat(file).then((s) => `${s.size}:${s.mtimeMs}`, () => null);
-        const text = await fs.promises.readFile(file, 'utf-8');
-        const g = JSON.parse(text) as SerializedGraph;
-        if (!Array.isArray(g?.nodes)) continue;
-        if (!Array.isArray(g.edges)) g.edges = [];
-        files.push(file);
-        graphs.push(g);
-        read.set(file, { text, stat: st });
-      } catch {
-        // File doesn't exist or is invalid — skip
-      }
-    }
-    const { graph, stats, dangling } = mergeGraphs(graphs);
-    const byFile = new Map<string, Edge[]>();
-    for (const d of dangling) {
-      const file = files[d.source - 1];
-      if (file === undefined) continue; // from base: LevelDB has no "file"
-      if (!byFile.has(file)) byFile.set(file, []);
-      byFile.get(file)!.push(d.edge);
-    }
-    this.lastReport = { stats, files, dangling: byFile, read };
-    return base === null && files.length === 0 ? null : graph;
+    const { graph, report } = await readMergedSources(this.layout, base);
+    this.lastReport = report;
+    return graph;
   }
 
   /**
@@ -365,4 +337,68 @@ export interface RecordStore {
   getRecord<T>(prefix: string, id: string): Promise<T | undefined>;
   deleteRecord(prefix: string, id: string): Promise<void>;
   listRecords<T>(prefix: string): Promise<T[]>;
+}
+
+/**
+ * What a GraphKMStore needs from its durable store: the keyed records, plus
+ * hydrate (durable state merged with the JSON exports), a re-merge of the
+ * exports over a given base, the report of the last merge, a full-graph
+ * persist and close. `PersistenceManager` (LevelDB) and `DoltPersistence`
+ * (Dolt) implement it.
+ */
+export interface PersistenceBackend extends RecordStore {
+  hydrate(): Promise<SerializedGraph | null>;
+  readMerged(base: SerializedGraph | null): Promise<SerializedGraph | null>;
+  readonly lastReport: HydrateReport | null;
+  persistGraph(serialized: SerializedGraph): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Merge `base` (the durable state, or the live graph on a reload) with every
+ * JSON file `layout` names. `base` goes first, so it wins ties. `graph` is
+ * null when there is nothing at all.
+ *
+ * Threat-model note (T-37-03-01): the JSON is untrusted data. `JSON.parse`
+ * does not pollute prototypes for plain-object parsing on Node 22; keys land
+ * on the parsed object's own properties only. No `Object.assign` into a
+ * prototype-shared object, no `lodash.merge`, no `eval`.
+ */
+export async function readMergedSources(
+  layout: ExportLayout,
+  base: SerializedGraph | null,
+): Promise<{ graph: SerializedGraph | null; report: HydrateReport }> {
+  const files: string[] = [];
+  const graphs: Array<SerializedGraph | null> = [base];
+  const seen = new Set<string>();
+  const read = new Map<string, { text: string; stat: string | null }>();
+  for (const f of layout.sources()) {
+    const file = path.resolve(f);
+    if (seen.has(file)) continue;
+    seen.add(file);
+    try {
+      const st = await fs.promises.stat(file).then((s) => `${s.size}:${s.mtimeMs}`, () => null);
+      const text = await fs.promises.readFile(file, 'utf-8');
+      const g = JSON.parse(text) as SerializedGraph;
+      if (!Array.isArray(g?.nodes)) continue;
+      if (!Array.isArray(g.edges)) g.edges = [];
+      files.push(file);
+      graphs.push(g);
+      read.set(file, { text, stat: st });
+    } catch {
+      // File doesn't exist or is invalid — skip
+    }
+  }
+  const { graph, stats, dangling } = mergeGraphs(graphs);
+  const byFile = new Map<string, Edge[]>();
+  for (const d of dangling) {
+    const file = files[d.source - 1];
+    if (file === undefined) continue; // from base: the durable store has no "file"
+    if (!byFile.has(file)) byFile.set(file, []);
+    byFile.get(file)!.push(d.edge);
+  }
+  return {
+    graph: base === null && files.length === 0 ? null : graph,
+    report: { stats, files, dangling: byFile, read },
+  };
 }

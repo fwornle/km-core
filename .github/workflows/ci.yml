@@ -19,6 +19,16 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
+      - name: Install Dolt (pinned)
+        env:
+          DOLT_VERSION: '2.8.3'
+          DOLT_SHA256: '48841c8c8f84de37703ebf42225a7d2d0bd44a5b837339e63d9d11eb794c4d65'
+        run: |
+          curl -fsSL -o /tmp/dolt.tar.gz "https://github.com/dolthub/dolt/releases/download/v${DOLT_VERSION}/dolt-linux-amd64.tar.gz"
+          echo "${DOLT_SHA256}  /tmp/dolt.tar.gz" | sha256sum -c -
+          tar xzf /tmp/dolt.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/dolt-linux-amd64/bin/dolt /usr/local/bin/dolt
+          dolt version
       - run: npm ci
       - run: npm run build
       - run: npm test
