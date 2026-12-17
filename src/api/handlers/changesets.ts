@@ -9,6 +9,9 @@
 import type { ChangeSetStatus, ChangeSetInput } from '../../changesets/types.js';
 import type { RouteDescriptor, KmCoreRouterOptions } from '../router.js';
 
+/** A bulk-accept batch id: what accept-bulk generates, and what a client may name. */
+const BATCH_RE = /^bulk-[A-Za-z0-9_-]{1,96}$/;
+
 const STATUSES: ChangeSetStatus[] = [
   'proposed', 'applied', 'held', 'accepted', 'rejected', 'discarded', 'failed', 'reverted',
 ];
@@ -145,17 +148,25 @@ export function changesetRoutes(opts: KmCoreRouterOptions = {}): RouteDescriptor
       }
       const by = reviewer(req);
       // One id for the whole accept, so it can be evaluated and reverted as one.
-      const batch = `bulk-${new Date().toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`;
+      // A client that sends one selection in several requests (to show
+      // progress) names the batch itself, so all its parts stay one batch.
+      const given = typeof req.body?.batch === 'string' && BATCH_RE.test(req.body.batch) ? req.body.batch as string : null;
+      if (req.body?.batch !== undefined && !given) {
+        res.status(400).json({ success: false, error: `batch must match ${BATCH_RE}` });
+        return;
+      }
+      const batch = given ?? `bulk-${new Date().toISOString().replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`;
+      const stamped = ids.length > 1 || given !== null;
       const results = [];
       for (const id of ids) {
         try {
-          const cs = await gate.accept(id, by, req.body?.note, ids.length > 1 ? batch : undefined);
+          const cs = await gate.accept(id, by, req.body?.note, stamped ? batch : undefined);
           results.push({ id, status: cs.status, ...(cs.error ? { error: cs.error } : {}) });
         } catch (err) {
           results.push({ id, status: 'error', error: err instanceof Error ? err.message : String(err) });
         }
       }
-      res.json({ success: true, data: results, ...(ids.length > 1 ? { batch } : {}) });
+      res.json({ success: true, data: results, ...(stamped ? { batch } : {}) });
     },
   });
 
