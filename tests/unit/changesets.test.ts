@@ -392,6 +392,25 @@ describe('CurationGate', () => {
     expect(await gate.get(fresh.id)).toBeDefined();
   });
 
+  test('compact can keep some statuses, and a dry run changes nothing', async () => {
+    let now = new Date('2026-01-01T00:00:00Z');
+    gate = new CurationGate(store, { policy: POLICY, now: () => now });
+    const applied = await gate.submit(input());
+    const held = await gate.submit(input({ source: 'agent' }));
+    const rejected = await gate.reject(held.id, 'frank');
+    now = new Date('2026-12-01T00:00:00Z');
+    expect(await gate.compact(90, { statuses: ['applied'], dryRun: true })).toBe(1);
+    expect(await gate.get(applied.id)).toBeDefined();
+    expect(await gate.compact(90, { statuses: ['applied'] })).toBe(1);
+    expect(await gate.get(applied.id)).toBeUndefined();
+    expect((await gate.get(rejected.id))?.status).toBe('rejected');
+    // held/proposed stay even when named.
+    const open = await gate.submit(input({ source: 'agent' }));
+    now = new Date('2027-06-01T00:00:00Z');
+    expect(await gate.compact(1, { statuses: ['held', 'proposed'] })).toBe(0);
+    expect(await gate.get(open.id)).toBeDefined();
+  });
+
   test('a relation to a node created in the same changeset applies', async () => {
     const a = mintEntityId();
     const b = mintEntityId();

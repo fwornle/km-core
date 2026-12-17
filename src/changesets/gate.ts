@@ -101,6 +101,14 @@ export interface ListFilter {
   limit?: number;
 }
 
+/** Options for `CurationGate.compact`. */
+export interface CompactOptions {
+  /** Only drop changesets in these statuses (held/proposed are never dropped). */
+  statuses?: ChangeSetStatus[];
+  /** Count what would be dropped, change nothing. */
+  dryRun?: boolean;
+}
+
 export class CurationGate extends EventEmitter {
   private policy: CurationPolicy;
   private readonly similarity?: PolicyContext['similarity'];
@@ -471,18 +479,28 @@ export class CurationGate extends EventEmitter {
   }
 
   /**
-   * Drop applied/accepted/rejected/discarded changesets older than the
-   * cutoff (held ones are never compacted). Returns how many were removed.
+   * Drop finished changesets created before the cutoff, with their journal
+   * files. Held and proposed ones are never compacted, whatever `statuses`
+   * says: they are open work. Returns how many were removed (or, with
+   * `dryRun`, would be).
+   *
+   * `statuses` narrows what is dropped — e.g. keep accepted/rejected ones,
+   * whose reviews feed trust, and drop only applied/failed/reverted. A
+   * dropped changeset can no longer be reverted: its undo record goes too.
    */
-  async compact(olderThanDays = 90): Promise<number> {
+  async compact(olderThanDays = 90, opts: CompactOptions = {}): Promise<number> {
     await this.restore();
     const cutoff = new Date(this.now().getTime() - olderThanDays * 86_400_000).toISOString();
+    const only = opts.statuses ? new Set<ChangeSetStatus>(opts.statuses) : null;
     let removed = 0;
     for (const cs of await this.store.records.listRecords<ChangeSet>(PREFIX)) {
       if (cs.status === 'held' || cs.status === 'proposed') continue;
+      if (only && !only.has(cs.status)) continue;
       if (cs.createdAt < cutoff) {
-        await this.store.records.deleteRecord(PREFIX, cs.id);
-        if (this.journalDir) fs.rmSync(path.join(this.journalDir, `${cs.id}.json`), { force: true });
+        if (!opts.dryRun) {
+          await this.store.records.deleteRecord(PREFIX, cs.id);
+          if (this.journalDir) fs.rmSync(path.join(this.journalDir, `${cs.id}.json`), { force: true });
+        }
         removed++;
       }
     }
