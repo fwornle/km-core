@@ -127,4 +127,25 @@ describe('changeset undo', () => {
     const one = await request(app).post(`/api/v1/changesets/${held[0].id}/revert`).send({});
     expect(one.status).toBe(409); // held, not applied
   });
+
+  test('routes: accept-bulk sent in parts with one client batch id stays one batch', async () => {
+    const app = express();
+    app.use(express.json());
+    const r = Router();
+    createKmCoreRouter(store, r, { curation: gate });
+    app.use('/api/v1', r);
+
+    const held = [];
+    for (const n of ['P', 'Q', 'R']) held.push(await gate.submit(cs([{ type: 'putEntity', entity: { id: mintEntityId(), name: n, entityType: 'Insight' } }], { source: 'agent', kind: 'add' })));
+    const batch = 'bulk-2026-12-17T10-00-00-000Z-abc123';
+    const part1 = await request(app).post('/api/v1/changesets/accept-bulk').send({ ids: [held[0].id, held[1].id], by: 'me', batch });
+    // A part of one still gets the batch: it belongs to the larger accept.
+    const part2 = await request(app).post('/api/v1/changesets/accept-bulk').send({ ids: [held[2].id], by: 'me', batch });
+    expect(part1.body.batch).toBe(batch);
+    expect(part2.body.batch).toBe(batch);
+    for (const h of held) expect((await gate.get(h.id))?.review?.batch).toBe(batch);
+
+    const bad = await request(app).post('/api/v1/changesets/accept-bulk').send({ ids: [mintEntityId()], by: 'me', batch: 'not a batch; drop table' });
+    expect(bad.status).toBe(400);
+  });
 });
