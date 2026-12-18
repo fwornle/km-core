@@ -179,6 +179,11 @@ describe.each(BACKENDS)('%s backend', (backend) => {
       await ctx.store.deleteEntity(id);
       expect(await ctx.store.getEntity(id)).toBeUndefined();
       expect(handler).toHaveBeenCalledTimes(1);
+      // The node is gone when the event fires, so the event carries it: a
+      // consumer keyed by other fields (legacyId) can still clean up.
+      const payload = handler.mock.calls[0]![0] as { id: string; entity: { id: string; name: string } };
+      expect(payload.id).toBe(id);
+      expect(payload.entity).toMatchObject({ id, name: 'ToDelete' });
     });
 
     test('addRelation persists edge and emits relation:added', async () => {
