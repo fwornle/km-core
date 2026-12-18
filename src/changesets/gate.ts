@@ -79,6 +79,8 @@ export interface CurationGateOptions {
   journalDir?: string;
   /** Near-duplicate score for rules with `nearDuplicateAbove`. */
   similarity?: PolicyContext['similarity'];
+  /** Evidence count for rules with `evidenceBelow`. */
+  evidence?: PolicyContext['evidence'];
   /** Clock, for tests. */
   now?: () => Date;
   /**
@@ -112,6 +114,7 @@ export interface CompactOptions {
 export class CurationGate extends EventEmitter {
   private policy: CurationPolicy;
   private readonly similarity?: PolicyContext['similarity'];
+  private readonly evidence?: PolicyContext['evidence'];
   private readonly now: () => Date;
   private readonly journalDir?: string;
   private readonly trust: CurationGateOptions['trust'];
@@ -125,6 +128,7 @@ export class CurationGate extends EventEmitter {
     super();
     this.policy = opts.policy;
     this.similarity = opts.similarity;
+    this.evidence = opts.evidence;
     this.now = opts.now ?? (() => new Date());
     this.journalDir = opts.journalDir;
     this.trust = opts.trust;
@@ -201,7 +205,7 @@ export class CurationGate extends EventEmitter {
     };
     await this.save(cs);
 
-    const result = await evaluatePolicy(this.policy, cs, { similarity: this.similarity });
+    const result = await evaluatePolicy(this.policy, cs, { similarity: this.similarity, evidence: this.evidence });
     cs.decision = { ...result, at: this.now().toISOString() };
 
     if (result.action === 'apply') return this.apply(cs, 'applied');

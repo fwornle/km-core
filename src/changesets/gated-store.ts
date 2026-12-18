@@ -52,6 +52,12 @@ export interface GatedStore extends Omit<GraphKMStore, WriteMethods | VersionMet
   readonly lastChangeset: ChangeSet | null;
   /** The store underneath, for code that must bypass the gate (migrations). */
   readonly raw: GraphKMStore;
+  /**
+   * The gate writes go through (null when ungated), for a writer that must see
+   * what it already proposed — e.g. a consolidator that would otherwise
+   * re-synthesize the sources of an insight still held for review.
+   */
+  readonly gate: CurationGate | null;
 }
 
 const KIND_OF: Record<BatchOp['type'], ChangeSetKind> = {
@@ -184,6 +190,7 @@ export function gatedStore(
   const proxy = new Proxy(store, {
     get(target, prop, receiver) {
       if (prop === 'raw') return store;
+      if (prop === 'gate') return gate;
       if (typeof prop === 'string' && (VERSION_METHODS as readonly string[]).includes(prop)) {
         return () => Promise.reject(new Error(`gatedStore: ${prop} is not available behind the curation gate; use .raw (migrations only)`));
       }
