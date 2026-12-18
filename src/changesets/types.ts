@@ -211,6 +211,12 @@ export interface CurationRule {
   layer?: string | string[];
   /** Matches only when the caller-supplied similarity is above this. */
   nearDuplicateAbove?: number;
+  /**
+   * Matches only when the caller-supplied evidence count (e.g. distinct days
+   * among a new insight's sources) is below this. No evidence hook, or a
+   * non-finite count, means the rule does not apply.
+   */
+  evidenceBelow?: number;
   action: CurationAction;
   reason?: string;
 }

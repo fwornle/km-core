@@ -39,6 +39,28 @@ describe('gatedStore', () => {
     expect(await gate.list()).toEqual([]);
   });
 
+  test('exposes its gate (null when ungated)', () => {
+    expect(gatedStore(store, gate, { source: 'observation' }).gate).toBe(gate);
+    expect(gatedStore(store, null, { source: 'observation' }).gate).toBeNull();
+  });
+
+  test('a gate with an evidence hook holds a thinly evidenced write', async () => {
+    const policy = validatePolicy({
+      kb: 't',
+      rules: [{ source: 'consolidation', kind: 'add', evidenceBelow: 2, action: 'hold', reason: 'thin' }, { source: 'consolidation', action: 'apply' }],
+    });
+    const evidence = (cs: { ops: Array<{ type: string; entity?: { metadata?: { days?: number } } }> }) =>
+      cs.ops.find((o) => o.type === 'putEntity')?.entity?.metadata?.days ?? Number.NaN;
+    const evGate = new CurationGate(store, { policy, evidence });
+    const s = gatedStore(store, evGate, { source: 'consolidation' });
+    const thin = await s.putEntity({ name: 'one day', entityType: 'Insight', metadata: { days: 1 } }, { skipOntologyCheck: true });
+    expect(s.lastChangeset).toMatchObject({ status: 'held', decision: { reason: 'thin', evidence: 1 } });
+    expect(await store.getEntity(thin)).toBeUndefined();
+    const ok = await s.putEntity({ name: 'two days', entityType: 'Insight', metadata: { days: 2 } }, { skipOntologyCheck: true });
+    expect(s.lastChangeset?.status).toBe('applied');
+    expect((await store.getEntity(ok))?.name).toBe('two days');
+  });
+
   test('each write becomes an applied changeset; the minted id is returned', async () => {
     const s = gatedStore(store, gate, { source: 'observation', provenance: { runId: 'run-7' } });
     const id = await s.putEntity({ name: 'x', entityType: 'Insight' }, { skipOntologyCheck: true });

@@ -23,6 +23,7 @@ const ruleSchema = z
     entityType: oneOrMany(z.string().min(1)).optional(),
     layer: oneOrMany(z.string().min(1)).optional(),
     nearDuplicateAbove: z.number().min(0).max(1).optional(),
+    evidenceBelow: z.number().int().min(1).optional(),
     action,
     reason: z.string().optional(),
   })
@@ -56,6 +57,13 @@ export interface PolicyContext {
    * entity it matched best (`match`), so a reviewer can compare the two.
    */
   similarity?: (cs: ChangeSet) => Promise<number | SimilarityScore>;
+  /**
+   * How much independent evidence backs the changeset's new content (the
+   * consumer decides the unit, e.g. distinct days among an insight's source
+   * digests). Called at most once, and only when a rule that could otherwise
+   * match has `evidenceBelow`. NaN (or no hook) = unknown: the rule is skipped.
+   */
+  evidence?: (cs: ChangeSet) => Promise<number> | number;
 }
 
 export interface SimilarityScore {
@@ -70,6 +78,7 @@ export interface PolicyResult {
   reason: string;
   similarity?: number;
   similarTo?: string;
+  evidence?: number;
 }
 
 const asList = <T>(v: T | T[] | undefined): T[] | undefined =>
@@ -100,6 +109,7 @@ function describe(rule: CurationRule): string {
   if (rule.entityType !== undefined) parts.push(`entityType=${asList(rule.entityType)!.join('|')}`);
   if (rule.layer !== undefined) parts.push(`layer=${asList(rule.layer)!.join('|')}`);
   if (rule.nearDuplicateAbove !== undefined) parts.push(`similarity>${rule.nearDuplicateAbove}`);
+  if (rule.evidenceBelow !== undefined) parts.push(`evidence<${rule.evidenceBelow}`);
   return parts.length ? parts.join(' ') : 'any';
 }
 
@@ -112,6 +122,13 @@ export async function evaluatePolicy(
   let similarity: number | undefined;
   let similarTo: string | undefined;
   let similarityKnown = false;
+  let evidence: number | undefined;
+  let evidenceKnown = false;
+  const extras = () => ({
+    ...(similarityKnown ? { similarity } : {}),
+    ...(similarTo ? { similarTo } : {}),
+    ...(evidenceKnown && Number.isFinite(evidence) ? { evidence } : {}),
+  });
 
   for (let i = 0; i < policy.rules.length; i++) {
     const rule = policy.rules[i];
@@ -129,19 +146,26 @@ export async function evaluatePolicy(
       }
       if (!(similarity! > rule.nearDuplicateAbove)) continue;
     }
+    if (rule.evidenceBelow !== undefined) {
+      if (!ctx.evidence) continue; // cannot tell — the rule does not apply
+      if (!evidenceKnown) {
+        evidence = await ctx.evidence(cs);
+        evidenceKnown = true;
+      }
+      // NaN / non-finite = unknown: never "below" a threshold.
+      if (!Number.isFinite(evidence) || !(evidence! < rule.evidenceBelow)) continue;
+    }
     return {
       action: rule.action,
       rule: i,
       reason: rule.reason ?? `rule ${i + 1} (${describe(rule)})`,
-      ...(similarityKnown ? { similarity } : {}),
-      ...(similarTo ? { similarTo } : {}),
+      ...extras(),
     };
   }
   return {
     action: policy.default ?? 'hold',
     rule: -1,
     reason: `no rule matched in the ${policy.kb} policy; default`,
-    ...(similarityKnown ? { similarity } : {}),
-    ...(similarTo ? { similarTo } : {}),
+    ...extras(),
   };
 }

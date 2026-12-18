@@ -107,6 +107,38 @@ describe('evaluatePolicy', () => {
     expect(low).toMatchObject({ action: 'apply', similarity: 0.5, similarTo: 'existing-2' });
   });
 
+  test('evidenceBelow holds thinly evidenced adds, and is skipped when evidence is unknown', async () => {
+    let calls = 0;
+    const policy = validatePolicy({
+      kb: 't',
+      rules: [
+        { source: 'consolidation', kind: 'add', evidenceBelow: 2, action: 'hold', reason: 'thin evidence' },
+        { source: 'consolidation', kind: 'add', evidenceBelow: 3, action: 'discard' },
+        { source: 'consolidation', kind: 'add', action: 'apply' },
+      ],
+    });
+    const cs = asCs(input({ source: 'consolidation' }));
+    const thin = await evaluatePolicy(policy, cs, { evidence: () => { calls++; return 1; } });
+    expect(thin).toMatchObject({ action: 'hold', reason: 'thin evidence', evidence: 1 });
+    expect(calls).toBe(1);
+    // computed once across rules that both name evidenceBelow
+    calls = 0;
+    expect(await evaluatePolicy(policy, cs, { evidence: async () => { calls++; return 2; } }))
+      .toMatchObject({ action: 'discard', evidence: 2 });
+    expect(calls).toBe(1);
+    expect(await evaluatePolicy(policy, cs, { evidence: () => 5 })).toMatchObject({ action: 'apply', evidence: 5 });
+    // unknown evidence (NaN) or no hook: the evidence rules do not apply
+    const unknown = await evaluatePolicy(policy, cs, { evidence: () => Number.NaN });
+    expect(unknown).toMatchObject({ action: 'apply' });
+    expect(unknown.evidence).toBeUndefined();
+    expect(await evaluatePolicy(policy, cs)).toMatchObject({ action: 'apply' });
+  });
+
+  test('evidenceBelow must be a positive integer', () => {
+    expect(() => validatePolicy({ kb: 't', rules: [{ evidenceBelow: 0, action: 'hold' }] })).toThrow(/invalid curation policy/);
+    expect(() => validatePolicy({ kb: 't', rules: [{ evidenceBelow: 1.5, action: 'hold' }] })).toThrow(/invalid curation policy/);
+  });
+
   test('layer and entityType rules', async () => {
     expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis', layer: 'L1' })))).action).toBe('hold');
     expect((await evaluatePolicy(POLICY, asCs(input({ source: 'wave-analysis', layer: 'L3' })))).action).toBe('apply');
