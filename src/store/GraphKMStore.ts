@@ -102,6 +102,7 @@ import type {
   EntityProvenance,
 } from '../types/entity.js';
 import type { EntityId } from '../ids/branded.js';
+import type { EntityDeleteEvent } from '../events/types.js';
 import type { BatchOp, FilterObject, PutEntityOpts } from './types.js';
 
 /**
@@ -1218,7 +1219,8 @@ export class GraphKMStore extends EventEmitter {
 
   /**
    * Delete an entity. Returns `true` if a node was removed, `false`
-   * if no such node existed. Emits `entity:delete` with `{ id }`.
+   * if no such node existed. Emits `entity:delete` with `{ id, entity }`
+   * (the entity as it was before removal).
    */
   async deleteEntity(id: EntityId): Promise<boolean> {
     this.assertWritable('deleteEntity');
@@ -1228,10 +1230,11 @@ export class GraphKMStore extends EventEmitter {
       this.graph.forEachEdge(id, (_k, attrs, src, tgt) => {
         this.touchRelation(src, String((attrs as Relation).type), tgt);
       });
+      const entity = { ...(this.graph.getNodeAttributes(id) as Entity) };
       this.markDeleted('entities', id, id);
       this.touchEntity(id);
       this.graph.dropNode(id);
-      this.emit('entity:delete', { id });
+      this.emit('entity:delete', { id, entity } satisfies EntityDeleteEvent);
       this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
       return true;
     });

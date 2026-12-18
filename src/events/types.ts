@@ -16,6 +16,12 @@ export interface EntityPutEvent {
 
 export interface EntityDeleteEvent {
   id: string;
+  /**
+   * The entity as it was just before it was removed. The node is gone when
+   * the event fires, so a consumer that must clean up what it keyed by other
+   * fields (e.g. a vector index keyed by `legacyId`) can only learn them here.
+   */
+  entity?: Entity;
 }
 
 export interface RelationAddedEvent {
