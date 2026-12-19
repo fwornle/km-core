@@ -12,8 +12,14 @@ export { GraphKMStore, StoreReadOnlyError } from './store/GraphKMStore.js';
 export type { GraphKMStoreOptions, ReloadStats } from './store/GraphKMStore.js';
 // Dolt backend: connection options and database helpers (the caller
 // resolves the connection; km-core never reads environment variables).
-export { createDoltDatabase, dropDoltDatabase } from './store/dolt-persistence.js';
-export type { DoltStoreOptions } from './store/dolt-persistence.js';
+export { createDoltDatabase, dropDoltDatabase, DoltPersistence } from './store/dolt-persistence.js';
+export type {
+  DoltStoreOptions,
+  CommitLogEntry,
+  CommitDetail,
+  CommitDetailEntity,
+  CommitEntityInfo,
+} from './store/dolt-persistence.js';
 export { domainLayout } from './store/layout.js';
 export type { ExportLayout } from './store/layout.js';
 export { mergeGraphs, pruneTombstones, relationKey, tombstonesOf } from './store/merge.js';
