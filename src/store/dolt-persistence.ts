@@ -705,12 +705,17 @@ export class DoltPersistence implements PersistenceBackend {
 
   /** Recent commits with per-commit entity diff counts, newest first.
    *  `from`/`to` bound `dolt_log.date` (inclusive, ISO-8601). Uncommitted
-   *  working changes are excluded. */
-  async commitLog(from?: string, to?: string, limit = 100): Promise<CommitLogEntry[]> {
+   *  working changes are excluded. With `includeEmpty === false` commits
+   *  that touched no entities (schema DDL, `km-core: pending writes`
+   *  housekeeping) are dropped before `limit` is applied. */
+  async commitLog(from?: string, to?: string, limit = 100, includeEmpty = true): Promise<CommitLogEntry[]> {
     const where: string[] = [];
     const params: unknown[] = [];
     if (from !== undefined) { where.push('l.date >= ?'); params.push(from); }
     if (to !== undefined) { where.push('l.date <= ?'); params.push(to); }
+    if (!includeEmpty) {
+      where.push(`EXISTS (SELECT 1 FROM dolt_diff_entities d WHERE d.to_commit = l.commit_hash AND d.to_commit <> 'WORKING')`);
+    }
     const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = await this.query(
       `SELECT l.commit_hash, l.committer, l.email, l.date, l.message

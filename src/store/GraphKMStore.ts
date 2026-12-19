@@ -759,9 +759,9 @@ export class GraphKMStore extends EventEmitter {
   /** Recent commits with per-commit entity diff counts, newest first.
    *  `from`/`to` bound the commit date (inclusive, ISO-8601). Null when not
    *  versioned. */
-  async commitLog(from?: string, to?: string, limit?: number): Promise<CommitLogEntry[] | null> {
+  async commitLog(from?: string, to?: string, limit?: number, includeEmpty = true): Promise<CommitLogEntry[] | null> {
     if (!this.dolt) return null;
-    return this.dolt.commitLog(from, to, limit ?? 100);
+    return this.dolt.commitLog(from, to, limit ?? 100, includeEmpty);
   }
 
   /** One commit's full diff (entity rows sanitized). Null when not versioned;
