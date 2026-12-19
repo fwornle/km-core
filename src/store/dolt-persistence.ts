@@ -720,7 +720,7 @@ export class DoltPersistence implements PersistenceBackend {
    *  working changes are excluded. With `includeEmpty === false` commits
    *  that touched no entities (schema DDL, `km-core: pending writes`
    *  housekeeping) are dropped before `limit` is applied. */
-  async commitLog(from?: string, to?: string, limit = 100, includeEmpty = true): Promise<CommitLogEntry[]> {
+  async commitLog(from?: string, to?: string, limit = 100, includeEmpty = true, offset = 0): Promise<CommitLogEntry[]> {
     const where: string[] = [];
     const params: unknown[] = [];
     if (from !== undefined) { where.push('l.date >= ?'); params.push(from); }
@@ -732,8 +732,8 @@ export class DoltPersistence implements PersistenceBackend {
     const rows = await this.query(
       `SELECT l.commit_hash, l.committer, l.email, l.date, l.message
          FROM dolt_log l ${w}
-        ORDER BY l.date DESC, l.commit_order DESC LIMIT ?`,
-      [...params, limit],
+        ORDER BY l.date DESC, l.commit_order DESC LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
     );
     const hashes = rows.map((r) => String(r.commit_hash));
     const counts = new Map<string, { added: number; modified: number; removed: number }>();
