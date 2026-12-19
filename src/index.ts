@@ -19,6 +19,7 @@ export type {
   CommitDetail,
   CommitDetailEntity,
   CommitEntityInfo,
+  CommitAddedEntity,
 } from './store/dolt-persistence.js';
 export { domainLayout } from './store/layout.js';
 export type { ExportLayout } from './store/layout.js';

@@ -245,7 +245,19 @@ export interface CommitLogEntry {
   entitiesAdded: number;
   entitiesModified: number;
   entitiesRemoved: number;
+  /** Entities this commit added (capped at ADDED_LIMIT), with their
+   *  ontology class. A Digest also lists the observations it was built
+   *  from (its `derivedFrom` relations). */
+  added: CommitAddedEntity[];
 }
+
+export interface CommitAddedEntity {
+  id: string;
+  ontologyClass: string | null;
+  derivedFrom?: string[];
+}
+
+const ADDED_LIMIT = 20;
 
 /** One entity row of a commit's diff, with the sanitized fields the
  *  timeline needs. Descriptions are truncated; embeddings never leave. */
@@ -745,6 +757,45 @@ export class DoltPersistence implements PersistenceBackend {
         counts.set(key, s);
       }
     }
+    const added = new Map<string, CommitAddedEntity[]>();
+    if (hashes.length > 0) {
+      const ph = hashes.map(() => '?').join(', ');
+      const addRows = await this.query(
+        `SELECT to_commit, to_id, to_ontology_class
+           FROM dolt_diff_entities
+          WHERE to_commit IN (${ph}) AND diff_type = 'added'`,
+        hashes,
+      );
+      for (const r of addRows) {
+        const key = String(r.to_commit);
+        const list = added.get(key) ?? [];
+        if (list.length >= ADDED_LIMIT) continue;
+        const cls = r.to_ontology_class == null ? null : String(r.to_ontology_class);
+        list.push({ id: String(r.to_id), ontologyClass: cls });
+        added.set(key, list);
+      }
+      // A digest's `derivedFrom` relations, read from the relation diff of
+      // the commit that added it: retention later deletes most digests
+      // together with their relations, so the current table has lost them.
+      const digestCommits = [...added.entries()].filter(([, l]) => l.some((e) => e.ontologyClass === 'Digest'));
+      if (digestCommits.length > 0) {
+        const cph = digestCommits.map(() => '?').join(', ');
+        const relRows = await this.query(
+          `SELECT to_commit, to_from_id, to_to_id
+             FROM dolt_diff_relations
+            WHERE to_commit IN (${cph}) AND diff_type = 'added' AND to_type = 'derivedFrom'`,
+          digestCommits.map(([c]) => c),
+        );
+        const sources = new Map<string, string[]>();
+        for (const r of relRows) {
+          const k = `${String(r.to_commit)}\u0000${String(r.to_from_id)}`;
+          (sources.get(k) ?? sources.set(k, []).get(k)!).push(String(r.to_to_id));
+        }
+        for (const [c, list] of digestCommits) {
+          for (const e of list) if (e.ontologyClass === 'Digest') e.derivedFrom = sources.get(`${c}\u0000${e.id}`) ?? [];
+        }
+      }
+    }
     return rows.map((r) => {
       const c = String(r.commit_hash);
       const s = counts.get(c);
@@ -757,6 +808,7 @@ export class DoltPersistence implements PersistenceBackend {
         entitiesAdded: s?.added ?? 0,
         entitiesModified: s?.modified ?? 0,
         entitiesRemoved: s?.removed ?? 0,
+        added: added.get(c) ?? [],
       };
     });
   }
