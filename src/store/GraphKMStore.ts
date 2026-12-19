@@ -70,6 +70,8 @@ import type { PersistenceBackend, RecordStore } from './persistence.js';
 import {
   DOLT_HASH_RE,
   DoltPersistence,
+  type CommitDetail,
+  type CommitLogEntry,
   type DoltChanges,
   type DoltStoreOptions,
   type EntityHistoryEntry,
@@ -752,6 +754,21 @@ export class GraphKMStore extends EventEmitter {
   async entityHistory(id: string): Promise<EntityHistoryEntry[] | null> {
     if (!this.dolt) return null;
     return this.dolt.entityHistory(id);
+  }
+
+  /** Recent commits with per-commit entity diff counts, newest first.
+   *  `from`/`to` bound the commit date (inclusive, ISO-8601). Null when not
+   *  versioned. */
+  async commitLog(from?: string, to?: string, limit?: number, includeEmpty = true, offset = 0): Promise<CommitLogEntry[] | null> {
+    if (!this.dolt) return null;
+    return this.dolt.commitLog(from, to, limit ?? 100, includeEmpty, offset);
+  }
+
+  /** One commit's full diff (entity rows sanitized). Null when not versioned;
+   *  throws when the commit is not in the log. */
+  async commitDetail(hash: string): Promise<CommitDetail | null> {
+    if (!this.dolt) return null;
+    return this.dolt.commitDetail(hash);
   }
 
   /** A copy of the live graph (the migration verifies against it). */
