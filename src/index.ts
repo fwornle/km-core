@@ -20,6 +20,9 @@ export type {
   CommitDetailEntity,
   CommitEntityInfo,
   CommitAddedEntity,
+  KnowledgeTimeline,
+  KnowledgeTimelineItem,
+  KnowledgeTimelineDetail,
 } from './store/dolt-persistence.js';
 export { domainLayout } from './store/layout.js';
 export type { ExportLayout } from './store/layout.js';

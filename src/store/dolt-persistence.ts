@@ -327,6 +327,58 @@ export interface CommitDetail {
 /** Description length served in history responses. */
 const COMMIT_DESCRIPTION_LIMIT = 2000;
 
+/** One observation, digest or insight on the knowledge timeline, at its own
+ *  date (the entity's `created_at`, not the commit that wrote it). */
+export interface KnowledgeTimelineItem {
+  id: string;
+  kind: 'Observation' | 'Digest' | 'Insight';
+  /** ISO-8601: when the observed work happened / the digest or insight was made. */
+  date: string;
+  /** Readable title: an observation's Intent line, a digest's theme, an insight's topic. */
+  title: string;
+  project: string | null;
+  agent: string | null;
+  quality: string | null;
+  /** Ids of the entities this one was built from: an observation's for a
+   *  digest (`derivedFrom`), a digest's for an insight (`synthesizedFrom`). */
+  sources: string[];
+}
+
+export interface KnowledgeTimeline {
+  items: KnowledgeTimelineItem[];
+  /** Items per kind in the whole range, before `limit`. */
+  totals: Record<'Observation' | 'Digest' | 'Insight', number>;
+}
+
+/** One entity of the knowledge timeline in full (sanitized). */
+export interface KnowledgeTimelineDetail extends KnowledgeTimelineItem {
+  description: string | null;
+  info: CommitEntityInfo;
+  /** The entities built from this one (the inverse of `sources`). */
+  usedBy: Array<{ id: string; kind: string; title: string; date: string }>;
+}
+
+const TIMELINE_CLASSES = ['Observation', 'Digest', 'Insight'] as const;
+const TIMELINE_LINK_TYPES: Record<string, string> = { Digest: 'derivedFrom', Insight: 'synthesizedFrom' };
+
+/** An observation's Intent line, else its name without the "Intent:" prefix. */
+function timelineTitle(cls: string, name: string, description: string | null, meta: Record<string, unknown>): string {
+  if (cls === 'Observation' && description) {
+    const m = /^\s*Intent:\s*(.+)$/m.exec(description);
+    if (m) return m[1].trim().slice(0, 200);
+  }
+  if (cls === 'Digest' && typeof meta.theme === 'string' && meta.theme) return meta.theme.slice(0, 200);
+  return name.replace(/^Intent:\s*/, '').slice(0, 200);
+}
+
+function parseMeta(v: unknown): Record<string, unknown> {
+  if (v == null) return {};
+  if (typeof v === 'string') {
+    try { return JSON.parse(v) as Record<string, unknown>; } catch { return {}; }
+  }
+  return typeof v === 'object' ? (v as Record<string, unknown>) : {};
+}
+
 function toIso(v: unknown): string {
   if (v instanceof Date) return v.toISOString();
   const d = new Date(String(v).replace(' ', 'T') + (/[zZ+]/.test(String(v)) ? '' : 'Z'));
@@ -859,6 +911,125 @@ export class DoltPersistence implements PersistenceBackend {
   /** One commit's full diff: its log row, its entity diff rows with the
    *  sanitized entity state at that commit, and the changed-row counts of
    *  the other tables. Throws when the commit is not in `dolt_log`. */
+  /**
+   * Observations, digests and insights at their own dates, oldest first,
+   * with the links between them: a digest's `derivedFrom` observations and
+   * an insight's `synthesizedFrom` digests. Reads the current tables (the
+   * store keeps the full history); bounds and `kinds` narrow it.
+   */
+  async knowledgeTimeline(
+    opts: { from?: string; to?: string; kinds?: string[]; limit?: number } = {},
+  ): Promise<KnowledgeTimeline> {
+    const kinds = (opts.kinds?.length ? opts.kinds : [...TIMELINE_CLASSES]).filter((k) =>
+      (TIMELINE_CLASSES as readonly string[]).includes(k),
+    );
+    const totals = { Observation: 0, Digest: 0, Insight: 0 };
+    if (kinds.length === 0) return { items: [], totals };
+    const where = [`ontology_class IN (${kinds.map(() => '?').join(', ')})`];
+    const params: unknown[] = [...kinds];
+    if (opts.from) { where.push('created_at >= ?'); params.push(opts.from); }
+    if (opts.to) { where.push('created_at <= ?'); params.push(opts.to); }
+    const rows = await this.query(
+      `SELECT id, name, ontology_class,
+              COALESCE(NULLIF(created_at, ''), NULLIF(updated_at, ''),
+                       JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.createdAt'))) AS created_at,
+              LEFT(description, 600) AS description,
+              JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.project')) AS project,
+              COALESCE(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.agent')),
+                       JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.agents[0]'))) AS agent,
+              JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.quality')) AS quality,
+              JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.theme')) AS theme,
+              JSON_UNQUOTE(JSON_EXTRACT(created_by, '$.agent')) AS created_agent
+         FROM entities
+        WHERE ${where.join(' AND ')}
+        ORDER BY 4 ASC`,
+      params,
+    );
+    for (const r of rows) totals[String(r.ontology_class) as keyof typeof totals]++;
+    const limited = opts.limit && rows.length > opts.limit ? rows.slice(rows.length - opts.limit) : rows;
+
+    const linkTypes = kinds.map((k) => TIMELINE_LINK_TYPES[k]).filter(Boolean);
+    const sources = new Map<string, string[]>();
+    if (linkTypes.length > 0) {
+      const rel = await this.query(
+        `SELECT from_id, to_id FROM relations WHERE type IN (${linkTypes.map(() => '?').join(', ')})`,
+        linkTypes,
+      );
+      for (const r of rel) {
+        const k = String(r.from_id);
+        (sources.get(k) ?? sources.set(k, []).get(k)!).push(String(r.to_id));
+      }
+    }
+    const items = limited.map((r): KnowledgeTimelineItem => {
+      const cls = String(r.ontology_class) as KnowledgeTimelineItem['kind'];
+      const meta: Record<string, unknown> = { theme: r.theme };
+      return {
+        id: String(r.id),
+        kind: cls,
+        date: toIso(r.created_at),
+        title: timelineTitle(cls, String(r.name ?? ''), r.description == null ? null : String(r.description), meta),
+        project: r.project == null ? null : String(r.project),
+        agent: r.agent != null ? String(r.agent) : r.created_agent != null ? String(r.created_agent) : null,
+        quality: r.quality == null ? null : String(r.quality),
+        sources: sources.get(String(r.id)) ?? [],
+      };
+    });
+    return { items, totals };
+  }
+
+  /** One timeline entity in full (sanitized: description truncated,
+   *  whitelisted metadata, no embedding), with what was built from it. */
+  async knowledgeTimelineDetail(id: string): Promise<KnowledgeTimelineDetail | null> {
+    const rows = await this.query(
+      `SELECT id, name, ontology_class,
+              COALESCE(NULLIF(created_at, ''), NULLIF(updated_at, '')) AS created_at,
+              description, metadata, created_by
+         FROM entities WHERE id = ?`,
+      [id],
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    const cls = String(r.ontology_class);
+    if (!(TIMELINE_CLASSES as readonly string[]).includes(cls)) return null;
+    const meta = parseMeta(r.metadata);
+    const desc = r.description == null ? null : String(r.description);
+    const linkType = TIMELINE_LINK_TYPES[cls];
+    const src = linkType
+      ? (await this.query(`SELECT to_id FROM relations WHERE from_id = ? AND type = ?`, [id, linkType])).map((x) => String(x.to_id))
+      : [];
+    const used = await this.query(
+      `SELECT e.id, e.name, e.ontology_class, e.created_at,
+              JSON_UNQUOTE(JSON_EXTRACT(e.metadata, '$.theme')) AS theme
+         FROM relations r JOIN entities e ON e.id = r.from_id
+        WHERE r.to_id = ? AND r.type IN ('derivedFrom', 'synthesizedFrom')
+        ORDER BY e.created_at`,
+      [id],
+    );
+    const createdBy = parseMeta(r.created_by);
+    return {
+      id: String(r.id),
+      kind: cls as KnowledgeTimelineItem['kind'],
+      date: toIso(r.created_at),
+      title: timelineTitle(cls, String(r.name ?? ''), desc, meta),
+      project: typeof meta.project === 'string' ? meta.project : null,
+      agent: typeof meta.agent === 'string'
+        ? meta.agent
+        : Array.isArray(meta.agents) && typeof meta.agents[0] === 'string'
+          ? meta.agents[0]
+          : typeof createdBy.agent === 'string' ? createdBy.agent : null,
+      quality: typeof meta.quality === 'string' ? meta.quality : null,
+      sources: src,
+      description: desc == null ? null : desc.slice(0, COMMIT_DESCRIPTION_LIMIT),
+      info: pickInfo(meta),
+      usedBy: used.map((u) => ({
+        id: String(u.id),
+        kind: String(u.ontology_class),
+        title: timelineTitle(String(u.ontology_class), String(u.name ?? ''), null, { theme: u.theme }),
+        date: toIso(u.created_at),
+      })),
+    };
+  }
+
   async commitDetail(hash: string): Promise<CommitDetail> {
     DoltPersistence.checkHash(hash);
     const logRows = await this.query(

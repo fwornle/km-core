@@ -24,6 +24,7 @@
 import type { GraphKMStore } from '../../store/GraphKMStore.js';
 import type { Entity, Relation, EntityProvenance } from '../../types/entity.js';
 import type { EntityId } from '../../ids/branded.js';
+import { awaitHydrated } from '../hydration.js';
 import type { RouteDescriptor, KmCoreRouterOptions } from '../router.js';
 import {
   entityToWire,
@@ -59,7 +60,7 @@ interface GraphLike {
 /** The live graph, once fully hydrated (a progressive hydration may still be
  *  loading history; these routes read the graph directly, so they wait). */
 async function getGraph(store: GraphKMStore): Promise<GraphLike> {
-  await store.whenHydrated();
+  await awaitHydrated(store);
   return (store as unknown as { graph: GraphLike }).graph;
 }
 

@@ -72,6 +72,8 @@ import {
   DoltPersistence,
   type CommitDetail,
   type CommitLogEntry,
+  type KnowledgeTimeline,
+  type KnowledgeTimelineDetail,
   type DoltChanges,
   type DoltStoreOptions,
   type EntityHistoryEntry,
@@ -843,6 +845,22 @@ export class GraphKMStore extends EventEmitter {
   async commitDetail(hash: string): Promise<CommitDetail | null> {
     if (!this.dolt) return null;
     return this.dolt.commitDetail(hash);
+  }
+
+  /** Observations, digests and insights at their own dates, with their
+   *  source links. Null when not versioned. */
+  async knowledgeTimeline(
+    opts: { from?: string; to?: string; kinds?: string[]; limit?: number } = {},
+  ): Promise<KnowledgeTimeline | null> {
+    if (!this.dolt) return null;
+    return this.dolt.knowledgeTimeline(opts);
+  }
+
+  /** One knowledge-timeline entity in full (sanitized). Null when not
+   *  versioned or not a timeline entity. */
+  async knowledgeTimelineDetail(id: string): Promise<KnowledgeTimelineDetail | null> {
+    if (!this.dolt) return null;
+    return this.dolt.knowledgeTimelineDetail(id);
   }
 
   /** A copy of the live graph (the migration verifies against it). */
