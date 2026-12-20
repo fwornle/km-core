@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.2.6] - 2026-12-20
+
+### Added
+
+- **Dolt persistence backend.** `GraphKMStore({ dolt: { url | host/port, database, readOnly?, … } })`
+  persists the graph row by row in a Dolt database (`entities`, `relations`, `records`,
+  `tombstones`), as the alternative to `dbPath` (LevelDB). One outermost write is one SQL
+  transaction. Commits are debounced (`commitDebounceMs`, default 5 s). Coherence across
+  processes works by database hash (`coherenceMs`), with a full-reload backstop every 10 min.
+  `readOnly` opens reject every write.
+- **Versioning on Dolt.** `commitVersion`, snapshot tags (`createSnapshotTag`,
+  `listSnapshotTags`, `restoreToTag`, also behind the snapshot endpoints), `revertCommit`
+  scoped to a changeset, `entityHistory` (`GET /entities/:id/history`), and `commitLog` /
+  `commitDetail` with paging and optional dropping of empty housekeeping commits. Changesets
+  are recorded as Dolt commits.
+- **Progressive hydration.** `progressive: { classes, hotDays = 14, pageSize = 2000 }` makes
+  `open()` resolve after loading everything except the old history of `classes`. The rest pages
+  in newest-first in the background, and the JSON exports are merged after the last page.
+  Reads the loaded part answers completely are served at once: `getEntity` of a loaded id, any
+  other class, and `findByOntologyClass(cls, { since })` / `findRecentByAgent` inside the
+  window. Every other read, every write, exports, reloads and restores wait.
+  `hydration` (stage, cutoff, loaded, history, hotMs, completeMs), `whenHydrated()`, and the
+  events `store:hydration` / `store:hydrated`.
+- `findByOntologyClass(cls, { since })` filters on `createdAt`.
+- `ExportLayout.bucketOf(metadata, entity?)` receives the whole entity, so a layout can file by
+  class and date (e.g. month-sharded history).
+- `KmCoreRouterOptions.relationFilter` for `GET /relations` (sync or async), the counterpart
+  of `entityFilter`.
+- Changesets: `evidenceBelow` policy rule, `GatedStore.gate`, client-named batches for
+  accept-bulk, and `compact()` with statuses and `dryRun`.
+- `entity:delete` events carry the removed entity.
+
+### Changed
+
+- Dolt schema: index `ix_class_created (ontology_class, created_at)`, added once to existing
+  databases on the first writable connect (one schema commit).
+
+### Fixed
+
+- A Dolt revert tombstones the rows it removes; `restore` carries the payload's tombstones.
+- An unknown Dolt database or denied access fails at once instead of retrying for 30 s.
+
 ## [0.2.5] - 2026-12-14
 
 ### Added
