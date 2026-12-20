@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.7] - 2026-12-20
+
+### Fixed
+
+- The graph-reading routes (`/clusters`, `/stats`, `/export`, `/graph/*`) answered 500 on a
+  router mounted on a store without progressive hydration (OKM's `GraphStore`): 0.2.6 called
+  `store.whenHydrated()` unconditionally. They now wait only when the store has it.
+
 ## [0.2.6] - 2026-12-20
 
 ### Added
