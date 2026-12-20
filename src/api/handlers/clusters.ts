@@ -26,6 +26,7 @@
 
 import type { GraphKMStore } from '../../store/GraphKMStore.js';
 import { clusterEntities } from '../../intelligence/clustering.js';
+import { awaitHydrated } from '../hydration.js';
 import type { RouteDescriptor } from '../router.js';
 
 interface GraphLike {
@@ -53,7 +54,7 @@ export function clusterRoutes(store: GraphKMStore): RouteDescriptor[] {
         const seed = Number.isFinite(callerSeed) ? callerSeed : DEFAULT_LOUVAIN_SEED;
         const minSize =
           rawMinSize !== undefined ? Math.max(1, parseInt(rawMinSize, 10) || 1) : 1;
-        await store.whenHydrated();
+        await awaitHydrated(store);
         const graph = (store as unknown as { graph: GraphLike }).graph;
         // Empty graph: emit the wire envelope shape with zero counts (NOT [],
         // so callers see the same shape regardless of graph state).
