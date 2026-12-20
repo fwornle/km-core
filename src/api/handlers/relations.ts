@@ -45,7 +45,9 @@ export function relationRoutes(
       // through POST /relations gets a graphology `geid_…` id instead, so the
       // delete route 404'd on the majority of the graph while handing the
       // caller a key that looked entirely plausible.
-      const relations = await store.findRelations(filter, { withKey: true });
+      let relations = await store.findRelations(filter, { withKey: true });
+      const keep = (await opts.relationFilter?.((req.query ?? {}) as Record<string, unknown>)) ?? null;
+      if (keep) relations = relations.filter(keep);
       res.json({
         success: true,
         // 44-CONTEXT-amendment.md: emit graphology edge envelope per OKM

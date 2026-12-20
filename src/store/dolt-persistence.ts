@@ -23,6 +23,7 @@ import {
 } from './persistence.js';
 import {
   canonicalJson,
+  DOLT_INDEX_MIGRATIONS,
   DOLT_SCHEMA_STATEMENTS,
   DOLT_TABLES,
   ENTITY_COLUMNS,
@@ -234,6 +235,98 @@ export interface EntityHistoryEntry {
   message: string;
 }
 
+/** One commit in `dolt_log` with its per-diff-type entity counts. */
+export interface CommitLogEntry {
+  commit: string;
+  committer: string;
+  email: string;
+  /** ISO-8601. */
+  date: string;
+  message: string;
+  entitiesAdded: number;
+  entitiesModified: number;
+  entitiesRemoved: number;
+  /** Entities this commit added (capped at ADDED_LIMIT), with their
+   *  ontology class. A Digest also lists the observations it was built
+   *  from (its `derivedFrom` relations). */
+  added: CommitAddedEntity[];
+}
+
+export interface CommitAddedEntity {
+  id: string;
+  ontologyClass: string | null;
+  derivedFrom?: string[];
+}
+
+const ADDED_LIMIT = 20;
+
+/** One entity row of a commit's diff, with the sanitized fields the
+ *  timeline needs. Descriptions are truncated; embeddings never leave. */
+export interface CommitDetailEntity {
+  id: string;
+  name: string | null;
+  change: 'added' | 'modified' | 'removed';
+  ontologyClass: string | null;
+  description: string | null;
+  /** Whitelisted, human-readable metadata (agent, project, theme, files,
+   *  quality, source counts). Never the raw conversation `messages`. */
+  info: CommitEntityInfo;
+}
+
+export interface CommitEntityInfo {
+  agent?: string;
+  project?: string;
+  /** Digest theme. */
+  theme?: string;
+  quality?: string;
+  date?: string;
+  filesTouched?: string[];
+  /** How many observations a digest consolidates. */
+  sourceCount?: number;
+  observationIds?: string[];
+}
+
+function pickInfo(meta: unknown): CommitEntityInfo {
+  const m = (meta && typeof meta === 'object' ? meta : {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+  const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined);
+  const agents = strs(m.agents);
+  const info: CommitEntityInfo = {};
+  const agent = str(m.agent) ?? (agents && agents.length > 0 ? agents.join(', ') : undefined);
+  if (agent) info.agent = agent;
+  for (const k of ['project', 'theme', 'quality', 'date'] as const) {
+    const v = str(m[k]);
+    if (v) info[k] = v;
+  }
+  const files = strs(m.files_touched);
+  if (files && files.length > 0) info.filesTouched = files.slice(0, 50);
+  const obs = strs(m.observation_ids);
+  if (obs && obs.length > 0) info.observationIds = obs.slice(0, 200);
+  if (typeof m.sourceCount === 'number') info.sourceCount = m.sourceCount;
+  else if (obs) info.sourceCount = obs.length;
+  return info;
+}
+
+/** Everything one commit changed, in the shape the history routes serve.
+ *  The commit's log row plus its entity diff rows (sanitized state at that
+ *  commit) and the changed row counts of the other tables. */
+export interface CommitDetail {
+  commit: string;
+  committer: string;
+  email: string;
+  /** ISO-8601. */
+  date: string;
+  message: string;
+  entities: CommitDetailEntity[];
+  /** `relations` rows whose content changed in this commit. */
+  relationsChanged: number;
+  /** `records` rows whose content changed in this commit. */
+  recordsChanged: number;
+}
+
+/** Description length served in history responses. */
+const COMMIT_DESCRIPTION_LIMIT = 2000;
+
 function toIso(v: unknown): string {
   if (v instanceof Date) return v.toISOString();
   const d = new Date(String(v).replace(' ', 'T') + (/[zZ+]/.test(String(v)) ? '' : 'Z'));
@@ -302,6 +395,32 @@ function graphAttributesWithout(attrs: Record<string, unknown> | undefined): Rec
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(attrs ?? {})) if (k !== TOMBSTONES_ATTR && v !== undefined) out[k] = v;
   return out;
+}
+
+/**
+ * The part of the graph a progressive hydration loads in the background:
+ * entities of `classes` (matched on `ontology_class` or `entity_type`)
+ * created before `before` (ISO-8601). An entity with no `created_at` is
+ * never history — it loads with the hot part.
+ */
+export interface HistoryWindow {
+  classes: readonly string[];
+  before: string;
+}
+
+/** WHERE clause matching a window's entities (bind `historyParams`). */
+function historyMatch(w: HistoryWindow): string {
+  if (w.classes.length === 0) return 'FALSE';
+  const ph = w.classes.map(() => '?').join(', ');
+  // COALESCE keeps the predicate two-valued: with a NULL column `IN` is
+  // NULL, `NOT (NULL)` is NULL, and the row would match neither the hot read
+  // nor any page — it would never load.
+  return `(COALESCE(ontology_class, '') IN (${ph}) OR COALESCE(entity_type, '') IN (${ph})) ` +
+    `AND created_at IS NOT NULL AND created_at < ?`;
+}
+
+function historyParams(w: HistoryWindow): unknown[] {
+  return [...w.classes, ...w.classes, w.before];
 }
 
 export class DoltPersistence implements PersistenceBackend {
@@ -396,12 +515,28 @@ export class DoltPersistence implements PersistenceBackend {
       `SELECT table_name FROM dolt_status WHERE status = 'new table'`,
     );
     const fresh = status.map((r) => String(r.table_name)).filter((t) => (DOLT_TABLES as readonly string[]).includes(t));
-    if (fresh.length === 0) return;
-    const conn = await pool.getConnection();
+    if (fresh.length > 0) {
+      await this.commitSchema(fresh, 'km-core: schema');
+      return; // a fresh table was created with every index already
+    }
+    const added: string[] = [];
+    for (const m of DOLT_INDEX_MIGRATIONS) {
+      const [ix] = await pool.query<RowDataPacket[]>(`SHOW INDEX FROM ${m.table} WHERE Key_name = ?`, [m.name]);
+      if (ix.length > 0) continue;
+      await pool.query(m.ddl);
+      added.push(m.name);
+      if (!fresh.includes(m.table)) fresh.push(m.table);
+    }
+    if (added.length > 0) await this.commitSchema(fresh, `km-core: schema (index ${added.join(', ')})`);
+  }
+
+  /** Stage `tables` and commit them as a schema change. */
+  private async commitSchema(tables: readonly string[], message: string): Promise<void> {
+    const conn = await this.pool!.getConnection();
     try {
-      await conn.query(`CALL DOLT_ADD(${fresh.map(() => '?').join(', ')})`, fresh);
+      await conn.query(`CALL DOLT_ADD(${tables.map(() => '?').join(', ')})`, [...tables]);
       await conn.query(`CALL DOLT_COMMIT('-m', ?, '--author', ?)`, [
-        'km-core: schema',
+        message,
         this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR,
       ]);
     } finally {
@@ -623,15 +758,200 @@ export class DoltPersistence implements PersistenceBackend {
     }));
   }
 
+  /** Recent commits with per-commit entity diff counts, newest first.
+   *  `from`/`to` bound `dolt_log.date` (inclusive, ISO-8601). Uncommitted
+   *  working changes are excluded. With `includeEmpty === false` commits
+   *  that touched no entities (schema DDL, `km-core: pending writes`
+   *  housekeeping) are dropped before `limit` is applied. */
+  async commitLog(from?: string, to?: string, limit = 100, includeEmpty = true, offset = 0): Promise<CommitLogEntry[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (from !== undefined) { where.push('l.date >= ?'); params.push(from); }
+    if (to !== undefined) { where.push('l.date <= ?'); params.push(to); }
+    if (!includeEmpty) {
+      where.push(`EXISTS (SELECT 1 FROM dolt_diff_entities d WHERE d.to_commit = l.commit_hash AND d.to_commit <> 'WORKING')`);
+    }
+    const w = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = await this.query(
+      `SELECT l.commit_hash, l.committer, l.email, l.date, l.message
+         FROM dolt_log l ${w}
+        ORDER BY l.date DESC, l.commit_order DESC LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
+    const hashes = rows.map((r) => String(r.commit_hash));
+    const counts = new Map<string, { added: number; modified: number; removed: number }>();
+    if (hashes.length > 0) {
+      const ph = hashes.map(() => '?').join(', ');
+      const diffRows = await this.query(
+        `SELECT to_commit, diff_type, COUNT(*) AS n
+           FROM dolt_diff_entities
+          WHERE to_commit IN (${ph}) AND to_commit <> 'WORKING'
+          GROUP BY to_commit, diff_type`,
+        hashes,
+      );
+      for (const r of diffRows) {
+        const key = String(r.to_commit);
+        const s = counts.get(key) ?? { added: 0, modified: 0, removed: 0 };
+        const n = Number(r.n ?? 0);
+        const t = String(r.diff_type);
+        if (t === 'added') s.added += n;
+        else if (t === 'modified') s.modified += n;
+        else if (t === 'removed') s.removed += n;
+        counts.set(key, s);
+      }
+    }
+    const added = new Map<string, CommitAddedEntity[]>();
+    if (hashes.length > 0) {
+      const ph = hashes.map(() => '?').join(', ');
+      const addRows = await this.query(
+        `SELECT to_commit, to_id, to_ontology_class
+           FROM dolt_diff_entities
+          WHERE to_commit IN (${ph}) AND diff_type = 'added'`,
+        hashes,
+      );
+      for (const r of addRows) {
+        const key = String(r.to_commit);
+        const list = added.get(key) ?? [];
+        if (list.length >= ADDED_LIMIT) continue;
+        const cls = r.to_ontology_class == null ? null : String(r.to_ontology_class);
+        list.push({ id: String(r.to_id), ontologyClass: cls });
+        added.set(key, list);
+      }
+      // A digest's `derivedFrom` relations, read from the relation diff of
+      // the commit that added it: retention later deletes most digests
+      // together with their relations, so the current table has lost them.
+      const digestCommits = [...added.entries()].filter(([, l]) => l.some((e) => e.ontologyClass === 'Digest'));
+      if (digestCommits.length > 0) {
+        const cph = digestCommits.map(() => '?').join(', ');
+        const relRows = await this.query(
+          `SELECT to_commit, to_from_id, to_to_id
+             FROM dolt_diff_relations
+            WHERE to_commit IN (${cph}) AND diff_type = 'added' AND to_type = 'derivedFrom'`,
+          digestCommits.map(([c]) => c),
+        );
+        const sources = new Map<string, string[]>();
+        for (const r of relRows) {
+          const k = `${String(r.to_commit)}\u0000${String(r.to_from_id)}`;
+          (sources.get(k) ?? sources.set(k, []).get(k)!).push(String(r.to_to_id));
+        }
+        for (const [c, list] of digestCommits) {
+          for (const e of list) if (e.ontologyClass === 'Digest') e.derivedFrom = sources.get(`${c}\u0000${e.id}`) ?? [];
+        }
+      }
+    }
+    return rows.map((r) => {
+      const c = String(r.commit_hash);
+      const s = counts.get(c);
+      return {
+        commit: c,
+        committer: String(r.committer),
+        email: String(r.email ?? ''),
+        date: toIso(r.date),
+        message: String(r.message),
+        entitiesAdded: s?.added ?? 0,
+        entitiesModified: s?.modified ?? 0,
+        entitiesRemoved: s?.removed ?? 0,
+        added: added.get(c) ?? [],
+      };
+    });
+  }
+
+  /** One commit's full diff: its log row, its entity diff rows with the
+   *  sanitized entity state at that commit, and the changed-row counts of
+   *  the other tables. Throws when the commit is not in `dolt_log`. */
+  async commitDetail(hash: string): Promise<CommitDetail> {
+    DoltPersistence.checkHash(hash);
+    const logRows = await this.query(
+      `SELECT committer, email, date, message FROM dolt_log WHERE commit_hash = ?`,
+      [hash],
+    );
+    if (logRows.length === 0) {
+      throw new Error(`km-core/dolt: commit ${hash} not found in dolt_log`);
+    }
+    const l = logRows[0];
+    const diffRows = await this.query(
+      `SELECT to_id, from_id, diff_type FROM dolt_diff_entities WHERE to_commit = ?`,
+      [hash],
+    );
+    const state = new Map<string, { name: string | null; cls: string | null; desc: string | null; info: CommitEntityInfo }>();
+    for (const ref of [hash, `${hash}~1`]) {
+      let rows: RowDataPacket[] = [];
+      try {
+        rows = await this.query(`SELECT id, name, ontology_class, description, metadata FROM entities AS OF ?`, [ref]);
+      } catch {
+        rows = []; // the first commit has no parent
+      }
+      for (const r of rows) {
+        const id = String(r.id);
+        if (state.has(id)) continue;
+        state.set(id, {
+          name: r.name == null ? null : String(r.name),
+          cls: r.ontology_class == null ? null : String(r.ontology_class),
+          desc: r.description == null ? null : String(r.description).slice(0, COMMIT_DESCRIPTION_LIMIT),
+          info: pickInfo(r.metadata),
+        });
+      }
+    }
+    const rank = { added: 0, modified: 1, removed: 2 } as const;
+    const entities = diffRows
+      .map((r) => {
+        const id = r.to_id != null ? String(r.to_id) : String(r.from_id);
+        const s = state.get(id);
+        return {
+          id,
+          name: s?.name ?? null,
+          change: String(r.diff_type) as CommitDetailEntity['change'],
+          ontologyClass: s?.cls ?? null,
+          description: s?.desc ?? null,
+          info: s?.info ?? {},
+        };
+      })
+      .sort((a, b) => (rank[a.change] ?? 3) - (rank[b.change] ?? 3) || a.id.localeCompare(b.id));
+    const pool = await this.db();
+    const countTable = async (table: string): Promise<number> => {
+      try {
+        const [rows] = await pool.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM DOLT_DIFF(?, ?, ?)`, [`${hash}~1`, hash, table]);
+        return Number(rows[0]?.n ?? 0);
+      } catch {
+        return 0; // the first commit has no parent
+      }
+    };
+    const [relationsChanged, recordsChanged] = await Promise.all([countTable('relations'), countTable('records')]);
+    return {
+      commit: hash,
+      committer: String(l.committer),
+      email: String(l.email ?? ''),
+      date: toIso(l.date),
+      message: String(l.message),
+      entities,
+      relationsChanged,
+      recordsChanged,
+    };
+  }
+
   // ------------------------------------------------------------------
   // Graph
   // ------------------------------------------------------------------
 
-  /** The stored graph. Edge keys are `relationKey(from, type, to)`. */
-  async readGraph(): Promise<SerializedGraph> {
+  /**
+   * The stored graph. Edge keys are `relationKey(from, type, to)`.
+   *
+   * `defer` leaves out the entities of `defer.classes` (by `ontology_class`
+   * or `entity_type`) created before `defer.before` — progressive
+   * hydration's hot window. Relations, tombstones and graph attributes are
+   * always read whole; a relation to a left-out entity is the caller's to
+   * hold until that entity arrives (`readEntityPage`).
+   */
+  async readGraph(defer?: HistoryWindow): Promise<SerializedGraph> {
     const pool = await this.db();
+    const entityQuery = defer
+      ? pool.query<RowDataPacket[]>(
+          `SELECT * FROM entities WHERE NOT (${historyMatch(defer)}) ORDER BY id`,
+          historyParams(defer),
+        )
+      : pool.query<RowDataPacket[]>(`SELECT * FROM entities ORDER BY id`);
     const [[ents], [rels], [stones], [attrs]] = await Promise.all([
-      pool.query<RowDataPacket[]>(`SELECT * FROM entities ORDER BY id`),
+      entityQuery,
       pool.query<RowDataPacket[]>(`SELECT * FROM relations ORDER BY from_id, type, to_id`),
       pool.query<RowDataPacket[]>(`SELECT kind, \`key\`, at, meta FROM tombstones`),
       pool.query<RowDataPacket[]>(`SELECT value FROM records WHERE prefix = ? AND id = ?`, [
@@ -663,8 +983,51 @@ export class DoltPersistence implements PersistenceBackend {
    * database holds the merged graph.
    */
   async hydrate(): Promise<SerializedGraph | null> {
-    const stored = await this.readGraph();
-    const t = stored.attributes[TOMBSTONES_ATTR] as Tombstones;
+    return this.hydrateOver(await this.readGraph());
+  }
+
+  /**
+   * How many entities `readGraph(window)` left out: what the background
+   * pages of a progressive hydration will bring in.
+   */
+  async countHistory(window: HistoryWindow): Promise<number> {
+    const rows = await this.query(`SELECT COUNT(*) AS n FROM entities WHERE ${historyMatch(window)}`, historyParams(window));
+    return Number(rows[0]?.n ?? 0);
+  }
+
+  /**
+   * One page of the entities `readGraph(window)` left out, newest first.
+   * `after` is the last row of the previous page (keyset paging on
+   * `(created_at, id)`, so a page never skips or repeats a row even when
+   * timestamps tie).
+   */
+  async readEntityPage(
+    window: HistoryWindow,
+    after: { createdAt: string; id: string } | null,
+    limit: number,
+  ): Promise<SerializedGraph['nodes']> {
+    const params: unknown[] = historyParams(window);
+    let cursor = '';
+    if (after) {
+      cursor = ' AND (created_at < ? OR (created_at = ? AND id < ?))';
+      params.push(after.createdAt, after.createdAt, after.id);
+    }
+    params.push(Math.max(1, Math.floor(limit)));
+    const rows = await this.query(
+      `SELECT * FROM entities WHERE ${historyMatch(window)}${cursor} ORDER BY created_at DESC, id DESC LIMIT ?`,
+      params,
+    );
+    return rows.map((r) => ({ key: String(r.id), attributes: rowToEntity(r) }));
+  }
+
+  /**
+   * Merge the JSON exports over `stored` (the database's graph, or the live
+   * graph once a progressive hydration has loaded all of it) and, unless
+   * read-only, write back whatever the exports added or changed (one
+   * commit). This is the second half of `hydrate`.
+   */
+  async hydrateOver(stored: SerializedGraph): Promise<SerializedGraph | null> {
+    const t = (stored.attributes[TOMBSTONES_ATTR] as Tombstones | undefined) ?? { entities: {}, relations: {} };
     const empty =
       stored.nodes.length === 0 &&
       stored.edges.length === 0 &&

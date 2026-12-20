@@ -56,7 +56,10 @@ interface GraphLike {
   neighbors(id: string): string[];
 }
 
-function getGraph(store: GraphKMStore): GraphLike {
+/** The live graph, once fully hydrated (a progressive hydration may still be
+ *  loading history; these routes read the graph directly, so they wait). */
+async function getGraph(store: GraphKMStore): Promise<GraphLike> {
+  await store.whenHydrated();
   return (store as unknown as { graph: GraphLike }).graph;
 }
 
@@ -161,7 +164,7 @@ export function queryRoutes(
     method: 'get',
     path: '/export',
     handler: async (_req, res) => {
-      const graph = getGraph(store);
+      const graph = await getGraph(store);
       const exported = graph.export();
       // 44-CONTEXT-amendment.md: emit the OKM ExportEndpointResponse wire shape:
       //   { options: {type, multi, allowSelfLoops},
@@ -223,7 +226,7 @@ export function queryRoutes(
     method: 'get',
     path: '/stats',
     handler: async (_req, res) => {
-      const graph = getGraph(store);
+      const graph = await getGraph(store);
 
       // Count layers + orphans via a single pass; component count via BFS.
       let evidenceCount = 0;
@@ -288,7 +291,7 @@ export function queryRoutes(
     method: 'get',
     path: '/graph/connectivity',
     handler: async (_req, res) => {
-      const graph = getGraph(store);
+      const graph = await getGraph(store);
 
       // Single pass: collect node attrs + degrees, identify orphans.
       const nodeAttrs = new Map<
@@ -400,7 +403,7 @@ export function queryRoutes(
     method: 'get',
     path: '/graph/orphans',
     handler: async (_req, res) => {
-      const graph = getGraph(store);
+      const graph = await getGraph(store);
       const orphans: Entity[] = [];
       graph.forEachNode((id, attrs) => {
         if (graph.degree(id) === 0) {

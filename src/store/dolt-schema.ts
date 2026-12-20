@@ -49,6 +49,7 @@ export const DOLT_SCHEMA_STATEMENTS: readonly string[] = [
   embedding        JSON,
   extra            JSON,
   KEY ix_class (ontology_class),
+  KEY ix_class_created (ontology_class, created_at),
   KEY ix_name (name(191))
 ) ${TABLE_OPTS}`,
   `CREATE TABLE IF NOT EXISTS relations (
@@ -81,6 +82,22 @@ export const DOLT_SCHEMA_STATEMENTS: readonly string[] = [
 ];
 
 export const DOLT_TABLES = ['entities', 'relations', 'records', 'tombstones'] as const;
+
+/**
+ * Indexes added after a table was first created. `CREATE TABLE IF NOT
+ * EXISTS` never touches an existing table, so a database created before an
+ * index existed gets it here, once, on the first writable connect.
+ *
+ * `ix_class_created` serves progressive hydration: the hot window and every
+ * background page are range scans on (class, created_at).
+ */
+export const DOLT_INDEX_MIGRATIONS: readonly { table: (typeof DOLT_TABLES)[number]; name: string; ddl: string }[] = [
+  {
+    table: 'entities',
+    name: 'ix_class_created',
+    ddl: 'CREATE INDEX ix_class_created ON entities (ontology_class, created_at)',
+  },
+];
 
 // ---------------------------------------------------------------------------
 // Column maps. Order matters: it is the INSERT column order.

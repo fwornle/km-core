@@ -70,9 +70,12 @@ import type { PersistenceBackend, RecordStore } from './persistence.js';
 import {
   DOLT_HASH_RE,
   DoltPersistence,
+  type CommitDetail,
+  type CommitLogEntry,
   type DoltChanges,
   type DoltStoreOptions,
   type EntityHistoryEntry,
+  type HistoryWindow,
   type RelationTriple,
   type SyncStats,
   type TagInfo,
@@ -171,6 +174,51 @@ export interface GraphKMStoreOptions {
   /** How long a deletion is remembered (and carried in the exports) so a
    *  copy that still has the entity cannot bring it back. Default 90 days. */
   tombstoneTtlDays?: number;
+  /**
+   * Progressive hydration (Dolt only; ignored on LevelDB). `open()` loads
+   * everything EXCEPT the entities of `classes` created more than `hotDays`
+   * ago, and resolves — the store answers at once. The rest streams in
+   * newest-first in pages of `pageSize`, yielding the event loop between
+   * pages; the JSON exports are merged after the last page.
+   *
+   * While that runs (`hydration.stage === 'warm'`):
+   *   - a read the hot part can answer completely is served at once:
+   *     `getEntity` of a loaded id, `findByOntologyClass` /
+   *     `countByOntologyClass` / `lastModifiedByClass` of any other class,
+   *     and `findByOntologyClass(cls, { since })` / `findRecentByAgent` with
+   *     a bound inside the hot window;
+   *   - every other read, every write, `exportJson`, `reloadSources` and
+   *     `restore` wait for the hydration to finish (`whenHydrated()`), so
+   *     no answer, write or export is ever computed from a partial graph;
+   *   - coherence checks are suspended (the hydration itself reads Dolt).
+   *
+   * Meant for append-mostly history (observations, digests) that is large
+   * and rarely read past its newest weeks.
+   */
+  progressive?: {
+    classes: readonly string[];
+    /** Default 14. */
+    hotDays?: number;
+    /** Default 2000. */
+    pageSize?: number;
+  };
+}
+
+/** Where a store's hydration stands (`GraphKMStore.hydration`). */
+export interface HydrationStatus {
+  /** `hot`: before `open()` resolved · `warm`: history still loading in the
+   *  background · `complete`: the whole graph is loaded · `failed`: the
+   *  background load failed and so did the fallback full load. */
+  stage: 'hot' | 'warm' | 'complete' | 'failed';
+  /** The hot window's lower bound (ISO), null without progressive hydration. */
+  cutoff: string | null;
+  /** History entities loaded so far, of `history`. */
+  loaded: number;
+  history: number;
+  /** ms from `open()` to the hot part being served, and to completion. */
+  hotMs: number | null;
+  completeMs: number | null;
+  error?: string;
 }
 
 /** Thrown by every mutation of a store opened read-only. */
@@ -272,10 +320,26 @@ export class GraphKMStore extends EventEmitter {
   private readonly persistOnClose: boolean;
   private readonly tombstoneTtlMs: number;
   private initialized = false;
+  private readonly progressive: { classes: readonly string[]; hotDays: number; pageSize: number } | null;
+  private hydrationStatus: HydrationStatus = {
+    stage: 'hot', cutoff: null, loaded: 0, history: 0, hotMs: null, completeMs: null,
+  };
+  /** The background half of a progressive hydration while it runs. */
+  private hydrating: Promise<void> | null = null;
+  /** Relations read in the hot part whose endpoint is still to come. */
+  private deferredEdges: SerializedGraph['edges'] = [];
+  private closing = false;
 
   constructor(opts: GraphKMStoreOptions) {
     super();
     this.persistOnClose = opts.persistOnClose ?? true;
+    this.progressive = opts.progressive && opts.dolt && opts.progressive.classes.length > 0
+      ? {
+          classes: [...opts.progressive.classes],
+          hotDays: opts.progressive.hotDays ?? 14,
+          pageSize: opts.progressive.pageSize ?? 2000,
+        }
+      : null;
     this.tombstoneTtlMs = (opts.tombstoneTtlDays ?? 90) * 86_400_000;
     this.graph = new MultiDirectedGraph<Entity, Relation>();
     const hasDb = typeof opts.dbPath === 'string' && opts.dbPath !== '';
@@ -403,6 +467,7 @@ export class GraphKMStore extends EventEmitter {
   private async writeScope<T>(fn: () => Promise<T>): Promise<T> {
     if (!this.dolt || this.journal.getStore()) return fn();
     const dolt = this.dolt;
+    await this.awaitHydration();
     await this.ensureFresh();
     const j: WriteJournal = { entities: new Set(), relations: new Map(), tombstones: new Map() };
     const run = (async () => {
@@ -482,14 +547,23 @@ export class GraphKMStore extends EventEmitter {
   // Coherence (D-13). Dolt is the shared source of truth and this graph is
   // a cache: before reads and outermost writes, at most every coherenceMs,
   // compare the database hash with the last one seen and reload on a
-  // difference; a full reload also runs as a 60 s backstop.
+  // difference; a full reload also runs as a 10 min backstop.
+  //
+  // The backstop was 60 s. A reload reads and re-imports the WHOLE graph, so
+  // its cost grows with the history kept in the store, and the hash check
+  // above already catches every change but one: a foreign write landing
+  // inside one of our own transactions (adoptHash takes the combined hash
+  // as ours). That case is rare enough for a 10 min net.
   // ------------------------------------------------------------------
 
-  private static readonly BACKSTOP_MS = 60_000;
+  private static readonly BACKSTOP_MS = 600_000;
 
   private ensureFresh(force = false): Promise<void> {
     const dolt = this.dolt;
     if (!dolt || !this.initialized || this.journal.getStore()) return Promise.resolve();
+    // The background hydration reads Dolt itself and re-checks the hash when
+    // it is done; a reload now would drop the history loaded so far.
+    if (this.hydrating) return Promise.resolve();
     const now = Date.now();
     const backstop = now - this.lastFullReloadAt >= GraphKMStore.BACKSTOP_MS;
     if (!force && !this.stale && !backstop && now - this.lastCheckAt < this.coherenceMs) return Promise.resolve();
@@ -645,6 +719,7 @@ export class GraphKMStore extends EventEmitter {
   async restoreToTag(name: string): Promise<TagRestore> {
     if (!this.dolt) return { restored: false, reason: 'not-versioned' };
     this.assertWritable('restoreToTag');
+    await this.awaitHydration();
     await this.settle();
     await this.commitPending();
     const r = await this.dolt.resetHard(name);
@@ -668,6 +743,7 @@ export class GraphKMStore extends EventEmitter {
       throw new Error(`revertCommit: invalid commit hash ${JSON.stringify(hash)}`);
     }
     this.assertWritable('revertCommit');
+    await this.awaitHydration();
     await this.settle();
     await this.commitPending();
     let touched;
@@ -754,9 +830,24 @@ export class GraphKMStore extends EventEmitter {
     return this.dolt.entityHistory(id);
   }
 
+  /** Recent commits with per-commit entity diff counts, newest first.
+   *  `from`/`to` bound the commit date (inclusive, ISO-8601). Null when not
+   *  versioned. */
+  async commitLog(from?: string, to?: string, limit?: number, includeEmpty = true, offset = 0): Promise<CommitLogEntry[] | null> {
+    if (!this.dolt) return null;
+    return this.dolt.commitLog(from, to, limit ?? 100, includeEmpty, offset);
+  }
+
+  /** One commit's full diff (entity rows sanitized). Null when not versioned;
+   *  throws when the commit is not in the log. */
+  async commitDetail(hash: string): Promise<CommitDetail | null> {
+    if (!this.dolt) return null;
+    return this.dolt.commitDetail(hash);
+  }
+
   /** A copy of the live graph (the migration verifies against it). */
   async toSerialized(): Promise<SerializedGraph> {
-    await this.ensureFresh();
+    await this.readable(false);
     return structuredClone(this.graph.export() as SerializedGraph);
   }
 
@@ -768,6 +859,8 @@ export class GraphKMStore extends EventEmitter {
    */
   async open(): Promise<void> {
     if (this.initialized) return;
+    if (this.progressive && this.dolt) return this.openProgressive(this.dolt, this.progressive);
+    const t0 = Date.now();
     const hydrated = await this.persistence.hydrate();
     if (hydrated !== null) {
       // Tolerant import: Graphology's native import() throws on the
@@ -775,19 +868,8 @@ export class GraphKMStore extends EventEmitter {
       // then edges with graceful skipping (matches OKM's
       // graph-store.ts:336-365 pattern).
       this.tolerantImport(hydrated);
-      const all = tombstonesOf(hydrated);
-      const kept = pruneTombstones(all, this.tombstoneTtlMs);
-      this.setTombstones(kept);
-      // Dolt holds what hydrate imported; drop the pruned tombstones there too.
-      if (this.dolt && !this.dolt.readOnly) {
-        const deleteTombstones: NonNullable<DoltChanges['deleteTombstones']> = [];
-        for (const k of Object.keys(all.entities)) if (!(k in kept.entities)) deleteTombstones.push({ kind: 'entity', key: k });
-        for (const k of Object.keys(all.relations)) if (!(k in kept.relations)) deleteTombstones.push({ kind: 'relation', key: k });
-        if (deleteTombstones.length > 0) {
-          await this.dolt.applyChanges({ deleteTombstones });
-          await this.noteWrite();
-        }
-      }
+      // Dolt holds what hydrate imported; drop the expired tombstones there too.
+      await this.dropExpiredTombstones(hydrated);
     }
     if (this.dolt) {
       this.lastSeenHash = await this.dolt.dbHash();
@@ -796,6 +878,220 @@ export class GraphKMStore extends EventEmitter {
     this.exporter.setDangling(this.persistence.lastReport?.dangling ?? new Map());
     if (this.persistence.lastReport?.read) this.exporter.noteRead(this.persistence.lastReport.read);
     this.initialized = true;
+    const ms = Date.now() - t0;
+    this.hydrationStatus = { stage: 'complete', cutoff: null, loaded: 0, history: 0, hotMs: ms, completeMs: ms };
+  }
+
+  /** Where the hydration stands (see `GraphKMStoreOptions.progressive`). */
+  get hydration(): HydrationStatus {
+    return { ...this.hydrationStatus };
+  }
+
+  /**
+   * Resolves once the whole graph is loaded — at once without progressive
+   * hydration. Rejects when the background load failed (`hydration.stage
+   * === 'failed'`).
+   */
+  async whenHydrated(): Promise<void> {
+    await this.awaitHydration();
+  }
+
+  private async awaitHydration(): Promise<void> {
+    if (this.hydrating) await this.hydrating;
+    if (this.hydrationStatus.stage === 'failed') {
+      throw new Error(`km-core/store: hydration failed: ${this.hydrationStatus.error ?? 'unknown error'}`);
+    }
+  }
+
+  /**
+   * Gate for reads: `hot` = the loaded part answers this read completely, so
+   * it need not wait for the background hydration.
+   */
+  private async readable(hot: boolean): Promise<void> {
+    if (!hot || this.hydrationStatus.stage === 'failed') await this.awaitHydration();
+    await this.ensureFresh();
+  }
+
+  /** True when entities of `cls` may still be loading in the background. */
+  private isDeferredClass(cls: string): boolean {
+    return this.hydrating !== null && this.progressive !== null && this.progressive.classes.includes(cls);
+  }
+
+  /** True when a read bounded below by `sinceISO` is inside the hot window. */
+  private insideHotWindow(sinceISO: string | undefined): boolean {
+    const cutoff = this.hydrationStatus.cutoff;
+    return typeof sinceISO === 'string' && cutoff !== null && sinceISO >= cutoff;
+  }
+
+  /**
+   * Stage 1 of a progressive hydration: everything but the old history,
+   * then start stage 2 in the background and return.
+   */
+  private async openProgressive(
+    dolt: DoltPersistence,
+    p: { classes: readonly string[]; hotDays: number; pageSize: number },
+  ): Promise<void> {
+    const t0 = Date.now();
+    const window: HistoryWindow = {
+      classes: p.classes,
+      before: new Date(t0 - p.hotDays * 86_400_000).toISOString(),
+    };
+    const startHash = await dolt.dbHash();
+    const [hot, history] = await Promise.all([dolt.readGraph(window), dolt.countHistory(window)]);
+    this.importHot(hot);
+    this.setTombstones(tombstonesOf(hot));
+    this.lastSeenHash = startHash;
+    this.lastCheckAt = this.lastFullReloadAt = Date.now();
+    this.initialized = true;
+    this.hydrationStatus = {
+      stage: 'warm', cutoff: window.before, loaded: 0, history, hotMs: Date.now() - t0, completeMs: null,
+    };
+    process.stderr.write(
+      `[km-core/store] hydrate (progressive): ${this.graph.order} nodes served after ${this.hydrationStatus.hotMs} ms; ` +
+        `${history} ${p.classes.join('/')} entities older than ${window.before} loading in the background\n`,
+    );
+    this.hydrating = this.completeHydration(dolt, window, p.pageSize, startHash, t0)
+      .catch((err: unknown) => this.hydrationFallback(err, t0))
+      .finally(() => {
+        this.hydrating = null;
+      });
+    this.hydrating.catch(() => undefined);
+  }
+
+  /** Nodes, then the edges whose endpoints are both here; the rest wait. */
+  private importHot(data: SerializedGraph): void {
+    for (const node of data.nodes) {
+      if (!this.graph.hasNode(node.key)) this.graph.addNode(node.key, node.attributes);
+    }
+    this.deferredEdges = [];
+    for (const edge of data.edges) {
+      if (!this.graph.hasNode(edge.source) || !this.graph.hasNode(edge.target)) {
+        this.deferredEdges.push(edge);
+        continue;
+      }
+      try {
+        this.graph.addDirectedEdgeWithKey(edge.key, edge.source, edge.target, edge.attributes);
+      } catch {
+        // duplicate edge — skip
+      }
+    }
+  }
+
+  /** Add the held edges whose endpoints have arrived. */
+  private attachDeferredEdges(): void {
+    const still: SerializedGraph['edges'] = [];
+    for (const edge of this.deferredEdges) {
+      if (!this.graph.hasNode(edge.source) || !this.graph.hasNode(edge.target)) {
+        still.push(edge);
+        continue;
+      }
+      try {
+        this.graph.addDirectedEdgeWithKey(edge.key, edge.source, edge.target, edge.attributes);
+      } catch {
+        // duplicate edge — skip
+      }
+    }
+    this.deferredEdges = still;
+  }
+
+  /**
+   * Stage 2: page the old history in, newest first, yielding between pages;
+   * then merge the JSON exports over the complete graph (what a plain
+   * hydrate does up front) and re-check the database hash.
+   */
+  private async completeHydration(
+    dolt: DoltPersistence,
+    window: HistoryWindow,
+    pageSize: number,
+    startHash: string,
+    t0: number,
+  ): Promise<void> {
+    let after: { createdAt: string; id: string } | null = null;
+    for (;;) {
+      if (this.closing) return;
+      const page = await dolt.readEntityPage(window, after, pageSize);
+      // Synchronous from here to the yield: a reader sees whole pages only.
+      for (const node of page) {
+        if (!this.graph.hasNode(node.key)) this.graph.addNode(node.key, node.attributes);
+      }
+      this.attachDeferredEdges();
+      this.hydrationStatus.loaded += page.length;
+      this.emit('store:hydration', this.hydration);
+      if (page.length < pageSize) break;
+      const last = page[page.length - 1]!;
+      after = { createdAt: String(last.attributes.createdAt), id: last.key };
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (this.closing) return;
+    // Dolt's foreign keys keep every relation's endpoints in `entities`, so
+    // an edge still waiting now points at something deleted meanwhile.
+    this.deferredEdges = [];
+
+    const beforeMerge = await dolt.dbHash();
+    const live = this.graph.export() as SerializedGraph;
+    const merged = await dolt.hydrateOver(live);
+    if (merged !== null && !sameGraph(live, merged)) {
+      // Synchronous swap: no reader observes the graph half-rebuilt.
+      this.graph.clear();
+      this.graph.replaceAttributes({});
+      this.tolerantImport(merged);
+    }
+    await this.dropExpiredTombstones(merged ?? live);
+    this.exporter.setDangling(dolt.lastReport?.dangling ?? new Map());
+    if (dolt.lastReport?.read) this.exporter.noteRead(dolt.lastReport.read);
+    this.lastSeenHash = await dolt.dbHash();
+    // Another writer moved the database while the pages were read: the next
+    // read reloads the whole graph.
+    if (beforeMerge !== startHash) this.stale = true;
+    this.lastCheckAt = this.lastFullReloadAt = Date.now();
+    this.hydrationStatus = { ...this.hydrationStatus, stage: 'complete', completeMs: Date.now() - t0 };
+    process.stderr.write(
+      `[km-core/store] hydrate (progressive): complete — ${this.graph.order} nodes, ${this.graph.size} edges ` +
+        `after ${this.hydrationStatus.completeMs} ms\n`,
+    );
+    this.emit('store:hydrated', this.hydration);
+  }
+
+  /** The background load failed: load the whole graph the plain way. */
+  private async hydrationFallback(err: unknown, t0: number): Promise<void> {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[km-core/store] progressive hydration failed (${msg}); loading the whole graph\n`);
+    try {
+      const full = await this.persistence.hydrate();
+      this.graph.clear();
+      this.graph.replaceAttributes({});
+      if (full !== null) {
+        this.tolerantImport(full);
+        await this.dropExpiredTombstones(full);
+      }
+      this.exporter.setDangling(this.persistence.lastReport?.dangling ?? new Map());
+      if (this.persistence.lastReport?.read) this.exporter.noteRead(this.persistence.lastReport.read);
+      if (this.dolt) this.lastSeenHash = await this.dolt.dbHash();
+      this.stale = false;
+      this.hydrationStatus = { ...this.hydrationStatus, stage: 'complete', completeMs: Date.now() - t0 };
+      this.emit('store:hydrated', this.hydration);
+    } catch (e) {
+      const m2 = e instanceof Error ? e.message : String(e);
+      this.hydrationStatus = { ...this.hydrationStatus, stage: 'failed', error: `${msg}; fallback: ${m2}` };
+      process.stderr.write(`[km-core/store] full load after a failed progressive hydration failed too: ${m2}\n`);
+      this.emit('store:hydrated', this.hydration);
+    }
+  }
+
+  /** Drop tombstones past their TTL, in memory and (writable Dolt) in the database. */
+  private async dropExpiredTombstones(source: SerializedGraph): Promise<void> {
+    const all = tombstonesOf(source);
+    const kept = pruneTombstones(all, this.tombstoneTtlMs);
+    this.setTombstones(kept);
+    if (this.dolt && !this.dolt.readOnly) {
+      const deleteTombstones: NonNullable<DoltChanges['deleteTombstones']> = [];
+      for (const k of Object.keys(all.entities)) if (!(k in kept.entities)) deleteTombstones.push({ kind: 'entity', key: k });
+      for (const k of Object.keys(all.relations)) if (!(k in kept.relations)) deleteTombstones.push({ kind: 'relation', key: k });
+      if (deleteTombstones.length > 0) {
+        await this.dolt.applyChanges({ deleteTombstones });
+        await this.noteWrite();
+      }
+    }
   }
 
   /**
@@ -808,6 +1104,7 @@ export class GraphKMStore extends EventEmitter {
   async reloadSources(): Promise<ReloadStats> {
     this.assertWritable('reloadSources');
     if (!this.initialized) await this.open();
+    await this.awaitHydration();
     const live = this.graph.export() as SerializedGraph;
     const before = new Set(this.graph.nodes());
     const merged = await this.persistence.readMerged(live);
@@ -918,6 +1215,7 @@ export class GraphKMStore extends EventEmitter {
     if (!this.initialized) {
       await this.open();
     }
+    await this.awaitHydration();
     this.tolerantImport(serialized);
     // The payload's deletions come along (newer wins, same TTL as open), so a
     // bulk import cannot drop what keeps an older copy from resurrecting them.
@@ -1212,7 +1510,7 @@ export class GraphKMStore extends EventEmitter {
    * `putEntity` JSDoc for the full footgun discussion.
    */
   async getEntity(id: EntityId): Promise<Entity | undefined> {
-    await this.ensureFresh();
+    await this.readable(this.graph.hasNode(id));
     if (!this.graph.hasNode(id)) return undefined;
     return this.graph.getNodeAttributes(id) as Entity;
   }
@@ -1279,15 +1577,17 @@ export class GraphKMStore extends EventEmitter {
    */
   async findByOntologyClass(
     cls: string,
-    opts?: { includeSuperseded?: boolean },
+    opts?: { includeSuperseded?: boolean; since?: string },
   ): Promise<Entity[]> {
-    await this.ensureFresh();
+    await this.readable(!this.isDeferredClass(cls) || this.insideHotWindow(opts?.since));
     const includeSuperseded = opts?.includeSuperseded === true;
+    const since = opts?.since;
     const nowMs = Date.now();
     const matches: Entity[] = [];
     for (const nodeId of this.graph.nodes()) {
       const entity = this.graph.getNodeAttributes(nodeId) as Entity;
       if (entity.entityType !== cls && entity.ontologyClass !== cls) continue;
+      if (since !== undefined && !(typeof entity.createdAt === 'string' && entity.createdAt >= since)) continue;
       if (!includeSuperseded && !this.isActive(entity, nowMs)) continue;
       matches.push(entity);
     }
@@ -1299,7 +1599,7 @@ export class GraphKMStore extends EventEmitter {
    * `findByOntologyClass`). KM roadmap P5: the trust recompute walks all.
    */
   async allEntities(opts?: { includeSuperseded?: boolean }): Promise<Entity[]> {
-    await this.ensureFresh();
+    await this.readable(false);
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     const out: Entity[] = [];
@@ -1339,7 +1639,7 @@ export class GraphKMStore extends EventEmitter {
       predicate?: (entity: Entity) => boolean;
     },
   ): Promise<number> {
-    await this.ensureFresh();
+    await this.readable(!this.isDeferredClass(cls));
     const includeSuperseded = opts?.includeSuperseded === true;
     const predicate = opts?.predicate;
     const nowMs = Date.now();
@@ -1374,7 +1674,7 @@ export class GraphKMStore extends EventEmitter {
     cls: string,
     opts?: { includeSuperseded?: boolean },
   ): Promise<string | null> {
-    await this.ensureFresh();
+    await this.readable(!this.isDeferredClass(cls));
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     let max: string | null = null;
@@ -1411,7 +1711,7 @@ export class GraphKMStore extends EventEmitter {
     selector: { system: string; id: string },
     opts?: { includeSuperseded?: boolean },
   ): Promise<Entity | undefined> {
-    await this.ensureFresh();
+    await this.readable(false);
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     for (const nodeId of this.graph.nodes()) {
@@ -1462,7 +1762,7 @@ export class GraphKMStore extends EventEmitter {
     contentHash: string,
     opts?: { ontologyClass?: string; includeSuperseded?: boolean },
   ): Promise<Entity[]> {
-    await this.ensureFresh();
+    await this.readable(false);
     const cls = opts?.ontologyClass ?? 'Observation';
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
@@ -1524,7 +1824,7 @@ export class GraphKMStore extends EventEmitter {
     limit: number,
     opts?: { ontologyClass?: string; includeSuperseded?: boolean },
   ): Promise<Entity[]> {
-    await this.ensureFresh();
+    await this.readable(!this.isDeferredClass(opts?.ontologyClass ?? 'Observation') || this.insideHotWindow(sinceISO));
     const cls = opts?.ontologyClass ?? 'Observation';
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
@@ -1773,7 +2073,7 @@ export class GraphKMStore extends EventEmitter {
     filter: Partial<Relation>,
     opts: { withKey?: boolean } = {},
   ): Promise<Array<Relation & { key?: string }>> {
-    await this.ensureFresh();
+    await this.readable(false);
     const matches: Array<Relation & { key?: string }> = [];
     for (const edgeId of this.graph.edges()) {
       const r = this.graph.getEdgeAttributes(edgeId) as Relation;
@@ -1817,7 +2117,7 @@ export class GraphKMStore extends EventEmitter {
    * underlying op for API consistency).
    */
   async getDegree(id: EntityId): Promise<number> {
-    await this.ensureFresh();
+    await this.readable(false);
     if (!this.graph.hasNode(id)) return 0;
     return this.graph.degree(id);
   }
@@ -1833,7 +2133,7 @@ export class GraphKMStore extends EventEmitter {
    * the graph, returns an empty array.
    */
   async getSupersessionChain(id: EntityId): Promise<Entity[]> {
-    await this.ensureFresh();
+    await this.readable(false);
     if (!this.graph.hasNode(id)) return [];
     const visited = new Set<EntityId>();
     // Phase 1: walk backward via the `supersedes` attribute, building
@@ -2020,7 +2320,7 @@ export class GraphKMStore extends EventEmitter {
     filter?: FilterObject,
     opts?: { includeSuperseded?: boolean },
   ): AsyncIterable<Entity> {
-    await this.ensureFresh();
+    await this.readable(false);
     const includeSuperseded = opts?.includeSuperseded === true;
     const nowMs = Date.now();
     for (const nodeId of this.graph.nodes()) {
@@ -2057,7 +2357,7 @@ export class GraphKMStore extends EventEmitter {
    * debounce window and assert byte-equal output immediately.
    */
   async exportJson(): Promise<void> {
-    await this.ensureFresh();
+    await this.readable(false);
     this.exporter.cancelPending();
     await this.exporter.exportJson(this.graph.export() as SerializedGraph);
   }
@@ -2103,6 +2403,10 @@ export class GraphKMStore extends EventEmitter {
    * caller ever passed the flag on a store it did mutate.
    */
   async close(): Promise<void> {
+    // A background hydration stops at its next page; nothing it loaded is
+    // written anywhere, so stopping it loses nothing.
+    this.closing = true;
+    if (this.hydrating) await this.hydrating.catch(() => undefined);
     if (this.dolt) {
       await this.settle();
       this.cancelCommitTimer();
@@ -2130,5 +2434,17 @@ export class GraphKMStore extends EventEmitter {
       // already closed — tolerate
     }
     this.initialized = false;
+    this.closing = false;
   }
+}
+
+/** Same node keys, same edge keys and every node's attributes the same object
+ *  (merge hands back the base's own objects for what it did not replace). */
+function sameGraph(a: SerializedGraph, b: SerializedGraph): boolean {
+  if (a.nodes.length !== b.nodes.length || a.edges.length !== b.edges.length) return false;
+  const nodes = new Map(a.nodes.map((n) => [n.key, n.attributes]));
+  for (const n of b.nodes) if (nodes.get(n.key) !== n.attributes) return false;
+  const edges = new Set(a.edges.map((e) => e.key));
+  for (const e of b.edges) if (!edges.has(e.key)) return false;
+  return true;
 }

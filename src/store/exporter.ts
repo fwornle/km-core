@@ -169,7 +169,7 @@ export class Exporter {
 
   /**
    * Write `data` out through the layout:
-   *   - nodes go to the file of their bucket (`layout.bucketOf(metadata)`),
+   *   - nodes go to the file of their bucket (`layout.bucketOf(metadata, entity)`),
    *   - edges go to the file of their SOURCE node (each edge lands in
    *     exactly one file),
    *   - tombstones go to the file their entity (or the relation's source)
@@ -212,7 +212,7 @@ export class Exporter {
 
       const nodeFile = new Map<string, string>();
       for (const node of data.nodes) {
-        const file = L.fileFor(L.bucketOf(node.attributes?.metadata as Record<string, unknown> | undefined));
+        const file = L.fileFor(L.bucketOf(node.attributes?.metadata as Record<string, unknown> | undefined, node.attributes));
         nodeFile.set(node.key, file);
         slot(file).nodes.push(node);
       }

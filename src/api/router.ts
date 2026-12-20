@@ -26,7 +26,7 @@
 
 import type { GraphKMStore } from '../store/GraphKMStore.js';
 import type { OntologyRegistry } from '../ontology/registry.js';
-import type { Entity } from '../types/entity.js';
+import type { Entity, Relation } from '../types/entity.js';
 import { entityRoutes } from './handlers/entities.js';
 import { relationRoutes } from './handlers/relations.js';
 import { queryRoutes } from './handlers/query.js';
@@ -83,6 +83,13 @@ export interface KmCoreRouterOptions {
    *  predicate, or null for "no filter". km-core has no notion of who owns
    *  an entity — the consumer does (coding maps `?teams=` to projects). */
   entityFilter?: (query: Record<string, unknown>) => ((e: Entity) => boolean) | null;
+  /** The same for GET /relations: a predicate from the query (sync or
+   *  async — it may need the store to decide), or null for no filter. Lets a
+   *  consumer drop the relations of entities its `entityFilter` left out, so
+   *  a client that loads both does not download edges it cannot draw. */
+  relationFilter?: (
+    query: Record<string, unknown>,
+  ) => ((r: Relation) => boolean) | null | Promise<((r: Relation) => boolean) | null>;
   /** What `GET /stats` reports as `activeSnapshot`: the snapshot the graph
    *  was restored to, or null while it is live. km-core does not know — a
    *  consumer with its own restore (OKM's git-based /api/okm/restore) does.
