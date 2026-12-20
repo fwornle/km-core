@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.8] - 2026-12-20
+
+### Security
+
+- `mysql2` (the Dolt client) 3.25.0 → 3.26.6: GHSA-v93x-5vhm-8mm2 (high, CVSS 8.2) and
+  GHSA-c9h3-m48x-p3gh (medium, CVSS 5.3).
+
 ## [0.2.7] - 2026-12-20
 
 ### Fixed
