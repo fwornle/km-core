@@ -94,7 +94,7 @@
     "graphology": "^0.26.0",
     "graphology-communities-louvain": "^2.0.2",
     "graphology-types": "^0.24.8",
-    "mysql2": "3.25.0",
+    "mysql2": "3.26.6",
     "uuidv7": "^1.2.1",
     "zod": "^3.25.76"
   },
