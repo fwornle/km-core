@@ -9,7 +9,7 @@ export const KM_CORE_VERSION = '0.1.0';
 // CORE-02: GraphKMStore composition class — repository API + UUIDv7 stamping
 // + events + atomic per-domain JSON export.
 export { GraphKMStore, StoreReadOnlyError } from './store/GraphKMStore.js';
-export type { GraphKMStoreOptions, ReloadStats } from './store/GraphKMStore.js';
+export type { GraphKMStoreOptions, HydrationStatus, ReloadStats } from './store/GraphKMStore.js';
 // Dolt backend: connection options and database helpers (the caller
 // resolves the connection; km-core never reads environment variables).
 export { createDoltDatabase, dropDoltDatabase, DoltPersistence } from './store/dolt-persistence.js';

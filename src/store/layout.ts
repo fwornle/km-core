@@ -8,11 +8,15 @@
 // how to merge, the consumer decides where things live.
 
 import * as path from 'node:path';
+import type { Entity } from '../types/entity.js';
 
 export interface ExportLayout {
   /** The bucket an entity is filed under, from its metadata. Also used for
-   *  tombstones, which carry a copy of the deleted entity's metadata keys. */
-  bucketOf(metadata: Record<string, unknown> | undefined): string;
+   *  tombstones, which carry a copy of the deleted entity's metadata keys
+   *  (and no `entity`). For a node, `entity` is the whole entity, so a layout
+   *  can also file by class and date — e.g. shard append-only history by
+   *  month, so a closed month's file never changes again. */
+  bucketOf(metadata: Record<string, unknown> | undefined, entity?: Readonly<Partial<Entity>>): string;
   /** Absolute path of the JSON file a bucket is written to. */
   fileFor(bucket: string): string;
   /** Every file hydrate reads and merges. Missing files are skipped. */

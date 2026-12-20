@@ -23,6 +23,7 @@ import {
 } from './persistence.js';
 import {
   canonicalJson,
+  DOLT_INDEX_MIGRATIONS,
   DOLT_SCHEMA_STATEMENTS,
   DOLT_TABLES,
   ENTITY_COLUMNS,
@@ -396,6 +397,32 @@ function graphAttributesWithout(attrs: Record<string, unknown> | undefined): Rec
   return out;
 }
 
+/**
+ * The part of the graph a progressive hydration loads in the background:
+ * entities of `classes` (matched on `ontology_class` or `entity_type`)
+ * created before `before` (ISO-8601). An entity with no `created_at` is
+ * never history — it loads with the hot part.
+ */
+export interface HistoryWindow {
+  classes: readonly string[];
+  before: string;
+}
+
+/** WHERE clause matching a window's entities (bind `historyParams`). */
+function historyMatch(w: HistoryWindow): string {
+  if (w.classes.length === 0) return 'FALSE';
+  const ph = w.classes.map(() => '?').join(', ');
+  // COALESCE keeps the predicate two-valued: with a NULL column `IN` is
+  // NULL, `NOT (NULL)` is NULL, and the row would match neither the hot read
+  // nor any page — it would never load.
+  return `(COALESCE(ontology_class, '') IN (${ph}) OR COALESCE(entity_type, '') IN (${ph})) ` +
+    `AND created_at IS NOT NULL AND created_at < ?`;
+}
+
+function historyParams(w: HistoryWindow): unknown[] {
+  return [...w.classes, ...w.classes, w.before];
+}
+
 export class DoltPersistence implements PersistenceBackend {
   readonly options: DoltStoreOptions;
   readonly readOnly: boolean;
@@ -488,12 +515,28 @@ export class DoltPersistence implements PersistenceBackend {
       `SELECT table_name FROM dolt_status WHERE status = 'new table'`,
     );
     const fresh = status.map((r) => String(r.table_name)).filter((t) => (DOLT_TABLES as readonly string[]).includes(t));
-    if (fresh.length === 0) return;
-    const conn = await pool.getConnection();
+    if (fresh.length > 0) {
+      await this.commitSchema(fresh, 'km-core: schema');
+      return; // a fresh table was created with every index already
+    }
+    const added: string[] = [];
+    for (const m of DOLT_INDEX_MIGRATIONS) {
+      const [ix] = await pool.query<RowDataPacket[]>(`SHOW INDEX FROM ${m.table} WHERE Key_name = ?`, [m.name]);
+      if (ix.length > 0) continue;
+      await pool.query(m.ddl);
+      added.push(m.name);
+      if (!fresh.includes(m.table)) fresh.push(m.table);
+    }
+    if (added.length > 0) await this.commitSchema(fresh, `km-core: schema (index ${added.join(', ')})`);
+  }
+
+  /** Stage `tables` and commit them as a schema change. */
+  private async commitSchema(tables: readonly string[], message: string): Promise<void> {
+    const conn = await this.pool!.getConnection();
     try {
-      await conn.query(`CALL DOLT_ADD(${fresh.map(() => '?').join(', ')})`, fresh);
+      await conn.query(`CALL DOLT_ADD(${tables.map(() => '?').join(', ')})`, [...tables]);
       await conn.query(`CALL DOLT_COMMIT('-m', ?, '--author', ?)`, [
-        'km-core: schema',
+        message,
         this.options.commitAuthor ?? DOLT_DEFAULT_AUTHOR,
       ]);
     } finally {
@@ -890,11 +933,25 @@ export class DoltPersistence implements PersistenceBackend {
   // Graph
   // ------------------------------------------------------------------
 
-  /** The stored graph. Edge keys are `relationKey(from, type, to)`. */
-  async readGraph(): Promise<SerializedGraph> {
+  /**
+   * The stored graph. Edge keys are `relationKey(from, type, to)`.
+   *
+   * `defer` leaves out the entities of `defer.classes` (by `ontology_class`
+   * or `entity_type`) created before `defer.before` — progressive
+   * hydration's hot window. Relations, tombstones and graph attributes are
+   * always read whole; a relation to a left-out entity is the caller's to
+   * hold until that entity arrives (`readEntityPage`).
+   */
+  async readGraph(defer?: HistoryWindow): Promise<SerializedGraph> {
     const pool = await this.db();
+    const entityQuery = defer
+      ? pool.query<RowDataPacket[]>(
+          `SELECT * FROM entities WHERE NOT (${historyMatch(defer)}) ORDER BY id`,
+          historyParams(defer),
+        )
+      : pool.query<RowDataPacket[]>(`SELECT * FROM entities ORDER BY id`);
     const [[ents], [rels], [stones], [attrs]] = await Promise.all([
-      pool.query<RowDataPacket[]>(`SELECT * FROM entities ORDER BY id`),
+      entityQuery,
       pool.query<RowDataPacket[]>(`SELECT * FROM relations ORDER BY from_id, type, to_id`),
       pool.query<RowDataPacket[]>(`SELECT kind, \`key\`, at, meta FROM tombstones`),
       pool.query<RowDataPacket[]>(`SELECT value FROM records WHERE prefix = ? AND id = ?`, [
@@ -926,8 +983,51 @@ export class DoltPersistence implements PersistenceBackend {
    * database holds the merged graph.
    */
   async hydrate(): Promise<SerializedGraph | null> {
-    const stored = await this.readGraph();
-    const t = stored.attributes[TOMBSTONES_ATTR] as Tombstones;
+    return this.hydrateOver(await this.readGraph());
+  }
+
+  /**
+   * How many entities `readGraph(window)` left out: what the background
+   * pages of a progressive hydration will bring in.
+   */
+  async countHistory(window: HistoryWindow): Promise<number> {
+    const rows = await this.query(`SELECT COUNT(*) AS n FROM entities WHERE ${historyMatch(window)}`, historyParams(window));
+    return Number(rows[0]?.n ?? 0);
+  }
+
+  /**
+   * One page of the entities `readGraph(window)` left out, newest first.
+   * `after` is the last row of the previous page (keyset paging on
+   * `(created_at, id)`, so a page never skips or repeats a row even when
+   * timestamps tie).
+   */
+  async readEntityPage(
+    window: HistoryWindow,
+    after: { createdAt: string; id: string } | null,
+    limit: number,
+  ): Promise<SerializedGraph['nodes']> {
+    const params: unknown[] = historyParams(window);
+    let cursor = '';
+    if (after) {
+      cursor = ' AND (created_at < ? OR (created_at = ? AND id < ?))';
+      params.push(after.createdAt, after.createdAt, after.id);
+    }
+    params.push(Math.max(1, Math.floor(limit)));
+    const rows = await this.query(
+      `SELECT * FROM entities WHERE ${historyMatch(window)}${cursor} ORDER BY created_at DESC, id DESC LIMIT ?`,
+      params,
+    );
+    return rows.map((r) => ({ key: String(r.id), attributes: rowToEntity(r) }));
+  }
+
+  /**
+   * Merge the JSON exports over `stored` (the database's graph, or the live
+   * graph once a progressive hydration has loaded all of it) and, unless
+   * read-only, write back whatever the exports added or changed (one
+   * commit). This is the second half of `hydrate`.
+   */
+  async hydrateOver(stored: SerializedGraph): Promise<SerializedGraph | null> {
+    const t = (stored.attributes[TOMBSTONES_ATTR] as Tombstones | undefined) ?? { entities: {}, relations: {} };
     const empty =
       stored.nodes.length === 0 &&
       stored.edges.length === 0 &&
