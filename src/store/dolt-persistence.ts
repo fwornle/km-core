@@ -978,17 +978,21 @@ export class DoltPersistence implements PersistenceBackend {
   }
 
   /** One timeline entity in full (sanitized: description truncated,
-   *  whitelisted metadata, no embedding), with what was built from it. */
+   *  whitelisted metadata, no embedding), with what was built from it.
+   *  `id` may also be a legacy id (the dashboard lists digests by theirs);
+   *  the result carries the graph id. */
   async knowledgeTimelineDetail(id: string): Promise<KnowledgeTimelineDetail | null> {
-    const rows = await this.query(
-      `SELECT id, name, ontology_class,
+    const cols = `SELECT id, name, ontology_class,
               COALESCE(NULLIF(created_at, ''), NULLIF(updated_at, '')) AS created_at,
               description, metadata, created_by
-         FROM entities WHERE id = ?`,
-      [id],
-    );
+         FROM entities`;
+    let rows = await this.query(`${cols} WHERE id = ?`, [id]);
+    if (rows.length === 0) {
+      rows = await this.query(`${cols} WHERE JSON_UNQUOTE(JSON_EXTRACT(legacy_id, '$.id')) = ? LIMIT 1`, [id]);
+    }
     if (rows.length === 0) return null;
     const r = rows[0];
+    id = String(r.id);
     const cls = String(r.ontology_class);
     if (!(TIMELINE_CLASSES as readonly string[]).includes(cls)) return null;
     const meta = parseMeta(r.metadata);
