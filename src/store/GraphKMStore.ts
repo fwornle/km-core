@@ -2301,21 +2301,20 @@ export class GraphKMStore extends EventEmitter {
       } else if (op.type === 'addRelation') {
         await this.addRelation(op.relation);
       } else if (op.type === 'removeRelation') {
-        // remove by (from, to, type) match
-        for (const edgeId of this.graph.edges()) {
-          const r = this.graph.getEdgeAttributes(edgeId) as Relation;
-          if (
-            r.from === op.relation.from &&
-            r.to === op.relation.to &&
-            r.type === op.relation.type
-          ) {
-            this.markDeleted('relations', relationKey(String(r.from), r.type, String(r.to)), String(r.from));
-            this.touchRelation(this.graph.source(edgeId), r.type, this.graph.target(edgeId));
-            this.graph.dropEdge(edgeId);
-            this.emit('relation:removed', { relation: r });
-            break;
-          }
-        }
+        // Remove by (from, type, to). Looked up among the edges between the
+        // two endpoints, not by scanning the whole graph: a batch that removes
+        // tens of thousands of relations was quadratic in the edge count.
+        const from = String(op.relation.from);
+        const to = String(op.relation.to);
+        if (!this.graph.hasNode(from) || !this.graph.hasNode(to)) continue;
+        const edgeId = this.graph.edges(from, to)
+          .find((e) => (this.graph.getEdgeAttributes(e) as Relation).type === op.relation.type);
+        if (edgeId === undefined) continue;
+        const r = this.graph.getEdgeAttributes(edgeId) as Relation;
+        this.markDeleted('relations', relationKey(from, r.type, to), from);
+        this.touchRelation(from, r.type, to);
+        this.graph.dropEdge(edgeId);
+        this.emit('relation:removed', { relation: r });
       }
     }
     this.exporter.scheduleExport(this.graph.export() as SerializedGraph);
