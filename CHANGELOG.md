@@ -8,6 +8,12 @@
   writes from now on, as well as the older `derivedFrom` (digest → observation) and
   `synthesizedFrom` (insight → digest), which every earlier commit still carries.
 
+### Fixed
+
+- `batch()` found each `removeRelation` op's edge by scanning every edge in the graph, so a
+  batch removing tens of thousands of relations was quadratic. It now looks among the edges
+  between the two endpoints.
+
 ## [0.2.8] - 2026-12-20
 
 ### Security
