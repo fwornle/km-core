@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- The knowledge timeline reads lineage under `derived_from`, the single lineage edge type coding
+  writes from now on, as well as the older `derivedFrom` (digest → observation) and
+  `synthesizedFrom` (insight → digest), which every earlier commit still carries.
+
 ## [0.2.8] - 2026-12-20
 
 ### Security

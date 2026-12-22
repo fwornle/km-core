@@ -359,7 +359,15 @@ export interface KnowledgeTimelineDetail extends KnowledgeTimelineItem {
 }
 
 const TIMELINE_CLASSES = ['Observation', 'Digest', 'Insight'] as const;
-const TIMELINE_LINK_TYPES: Record<string, string> = { Digest: 'derivedFrom', Insight: 'synthesizedFrom' };
+/** Lineage edge types per kind. `derived_from` is the one name lineage is
+ *  written under now; the older per-kind names stay readable because every
+ *  commit before the rename carries them, and the timeline reads history. */
+const TIMELINE_LINK_TYPES: Record<string, string[]> = {
+  Digest: ['derived_from', 'derivedFrom'],
+  Insight: ['derived_from', 'synthesizedFrom'],
+};
+/** Every lineage edge type, current and historical. */
+const LINEAGE_TYPES = ['derived_from', 'derivedFrom', 'synthesizedFrom'];
 
 /** An observation's Intent line, else its name without the "Intent:" prefix. */
 function timelineTitle(cls: string, name: string, description: string | null, meta: Record<string, unknown>): string {
@@ -878,8 +886,8 @@ export class DoltPersistence implements PersistenceBackend {
         const relRows = await this.query(
           `SELECT to_commit, to_from_id, to_to_id
              FROM dolt_diff_relations
-            WHERE to_commit IN (${cph}) AND diff_type = 'added' AND to_type = 'derivedFrom'`,
-          digestCommits.map(([c]) => c),
+            WHERE to_commit IN (${cph}) AND diff_type = 'added' AND to_type IN (?, ?)`,
+          [...digestCommits.map(([c]) => c), ...TIMELINE_LINK_TYPES.Digest],
         );
         const sources = new Map<string, string[]>();
         for (const r of relRows) {
@@ -948,7 +956,7 @@ export class DoltPersistence implements PersistenceBackend {
     for (const r of rows) totals[String(r.ontology_class) as keyof typeof totals]++;
     const limited = opts.limit && rows.length > opts.limit ? rows.slice(rows.length - opts.limit) : rows;
 
-    const linkTypes = kinds.map((k) => TIMELINE_LINK_TYPES[k]).filter(Boolean);
+    const linkTypes = [...new Set(kinds.flatMap((k) => TIMELINE_LINK_TYPES[k] ?? []))];
     const sources = new Map<string, string[]>();
     if (linkTypes.length > 0) {
       const rel = await this.query(
@@ -997,17 +1005,20 @@ export class DoltPersistence implements PersistenceBackend {
     if (!(TIMELINE_CLASSES as readonly string[]).includes(cls)) return null;
     const meta = parseMeta(r.metadata);
     const desc = r.description == null ? null : String(r.description);
-    const linkType = TIMELINE_LINK_TYPES[cls];
-    const src = linkType
-      ? (await this.query(`SELECT to_id FROM relations WHERE from_id = ? AND type = ?`, [id, linkType])).map((x) => String(x.to_id))
+    const linkTypes = TIMELINE_LINK_TYPES[cls] ?? [];
+    const src = linkTypes.length > 0
+      ? (await this.query(
+          `SELECT to_id FROM relations WHERE from_id = ? AND type IN (${linkTypes.map(() => '?').join(', ')})`,
+          [id, ...linkTypes],
+        )).map((x) => String(x.to_id))
       : [];
     const used = await this.query(
       `SELECT e.id, e.name, e.ontology_class, e.created_at,
               JSON_UNQUOTE(JSON_EXTRACT(e.metadata, '$.theme')) AS theme
          FROM relations r JOIN entities e ON e.id = r.from_id
-        WHERE r.to_id = ? AND r.type IN ('derivedFrom', 'synthesizedFrom')
+        WHERE r.to_id = ? AND r.type IN (${LINEAGE_TYPES.map(() => '?').join(', ')})
         ORDER BY e.created_at`,
-      [id],
+      [id, ...LINEAGE_TYPES],
     );
     const createdBy = parseMeta(r.created_by);
     return {
